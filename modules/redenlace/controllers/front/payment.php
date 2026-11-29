@@ -33,7 +33,11 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
             $transaction['status_url'] = $this->context->link->getModuleLink(
                 $this->module->name,
                 'status',
-                array(),
+                array(
+                    'id_cart' => (int) $transaction['id_cart'],
+                    'id_order' => (int) $transaction['id_order'],
+                    'key' => $this->context->customer->secure_key
+                ),
                 true
             );
             $transaction['confirmation_url'] = $this->context->link->getPageLink(
@@ -45,7 +49,10 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
                 . '&id_order=' . (int) $transaction['id_order']
                 . '&key=' . rawurlencode($this->context->customer->secure_key)
             );
-            $this->context->smarty->assign(array('transaction' => $transaction));
+            $this->context->smarty->assign(array(
+                'transaction' => $transaction,
+                'purchase' => $this->getPurchaseSummary($transaction)
+            ));
         } catch (Exception $exception) {
             $this->logInitiationFailure($exception);
             $this->errors[] = $this->module->l('No fue posible iniciar el pago QR. Intenta nuevamente o elige otro método de pago.', 'payment');
@@ -169,6 +176,45 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
         }
 
         return $createdAt + (int) Configuration::get(Redenlace::CONFIG_QR_VALIDITY);
+    }
+
+    /**
+     * Builds the summary from the already-created PrestaShop order instead of
+     * accepting prices or item data from the browser.
+     *
+     * @param array $transaction
+     * @return array
+     */
+    private function getPurchaseSummary(array $transaction)
+    {
+        $order = new Order((int) $transaction['id_order']);
+        if (!Validate::isLoadedObject($order)
+            || (int) $order->id_cart !== (int) $transaction['id_cart']) {
+            throw new RuntimeException('Unable to load the order purchase summary.');
+        }
+
+        $currency = new Currency((int) $order->id_currency);
+        if (!Validate::isLoadedObject($currency)) {
+            throw new RuntimeException('Unable to load the order currency.');
+        }
+
+        $items = array();
+        foreach ($order->getProducts() as $product) {
+            $items[] = array(
+                'name' => isset($product['product_name']) ? (string) $product['product_name'] : '',
+                'quantity' => isset($product['product_quantity']) ? (int) $product['product_quantity'] : 0,
+                'total' => Tools::displayPrice(
+                    isset($product['total_price_tax_incl']) ? $product['total_price_tax_incl'] : 0,
+                    $currency
+                )
+            );
+        }
+
+        return array(
+            'order_reference' => $order->reference,
+            'items' => $items,
+            'total' => Tools::displayPrice($order->total_paid_tax_incl, $currency)
+        );
     }
 
     /**

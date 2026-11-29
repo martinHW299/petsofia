@@ -17,6 +17,10 @@ class RedEnlaceOrderSynchronizer
     /** @var RedEnlaceTransactionRepository */
     private $repository;
 
+    /**
+     * @param Redenlace $module
+     * @param RedEnlaceTransactionRepository|null $repository
+     */
     public function __construct($module, $repository = null)
     {
         if (!$module instanceof Redenlace) {
@@ -36,33 +40,42 @@ class RedEnlaceOrderSynchronizer
      */
     public function synchronize(array $transaction, array $verified)
     {
-        if (empty($transaction['id_redenlace_transaction']) || empty($transaction['id_order'])) {
-            throw new RuntimeException('The RedEnlace transaction has no associated order.');
-        }
-
-        $targetStateId = $this->getTargetStateId($verified['estado']);
-        if ($targetStateId === 0) {
-            return false;
-        }
-        $pendingStateId = $this->module->getPendingOrderStateId();
-        if ($targetStateId < 1 || $pendingStateId < 1) {
-            throw new RuntimeException('The RedEnlace order-state configuration is incomplete.');
-        }
-
+        $transactionId = isset($transaction['id_redenlace_transaction'])
+            ? (int) $transaction['id_redenlace_transaction'] : 0;
+        $stage = 'input-validation';
+        $lockAcquired = false;
+        $lockName = '';
         $db = Db::getInstance();
-        if (!$db->execute('START TRANSACTION')) {
-            throw new RuntimeException('Unable to start RedEnlace order synchronization.');
-        }
         try {
-            // Locks this transaction row so duplicate concurrent callbacks cannot
-            // create duplicate order-history entries or e-mails.
-            $lockedTransaction = $db->getRow(
-                'SELECT * FROM `' . _DB_PREFIX_ . 'redenlace_transaction` WHERE id_redenlace_transaction = '
-                . (int) $transaction['id_redenlace_transaction'] . ' FOR UPDATE'
-            );
-            if (!is_array($lockedTransaction)) {
-                throw new RuntimeException('The RedEnlace transaction could not be locked.');
+            if ($transactionId < 1 || empty($transaction['id_order'])) {
+                throw new RuntimeException('The RedEnlace transaction has no associated order.');
             }
+            $targetStateId = $this->getTargetStateId($verified['estado']);
+            if ($targetStateId === 0) {
+                return false;
+            }
+            $pendingStateId = $this->module->getPendingOrderStateId();
+            if ($targetStateId < 1 || $pendingStateId < 1) {
+                throw new RuntimeException('The RedEnlace order-state configuration is incomplete.');
+            }
+
+            // MySQL advisory locks serialize duplicate callbacks on hosting
+            // setups where SELECT ... FOR UPDATE is not available through the
+            // PrestaShop database abstraction.
+            $stage = 'transaction-advisory-lock';
+            $lockName = 'redenlace_transaction_' . $transactionId;
+            if ((int) $db->getValue('SELECT GET_LOCK(\'' . pSQL($lockName) . '\', 10)') !== 1) {
+                throw new RuntimeException('Unable to acquire the RedEnlace transaction lock.');
+            }
+            $lockAcquired = true;
+
+            $stage = 'transaction-reload';
+            $lockedTransaction = $this->repository->findById($transactionId);
+            if (!is_array($lockedTransaction)) {
+                throw new RuntimeException('The RedEnlace transaction could not be reloaded.');
+            }
+
+            $stage = 'order-validation';
             $order = new Order((int) $lockedTransaction['id_order']);
             if (!Validate::isLoadedObject($order)
                 || (int) $order->id_cart !== (int) $lockedTransaction['id_cart']
@@ -73,11 +86,9 @@ class RedEnlaceOrderSynchronizer
 
             $paidStateId = (int) Configuration::get('PS_OS_PAYMENT');
             if ((int) $order->current_state === $paidStateId || (int) $order->current_state === $targetStateId) {
+                $stage = 'synchronization-marker';
                 if (!$this->repository->markOrderSynchronized((int) $lockedTransaction['id_redenlace_transaction'])) {
                     throw new RuntimeException('Unable to record RedEnlace order synchronization.');
-                }
-                if (!$db->execute('COMMIT')) {
-                    throw new RuntimeException('Unable to commit RedEnlace order synchronization.');
                 }
                 return true;
             }
@@ -87,25 +98,55 @@ class RedEnlaceOrderSynchronizer
                 throw new RuntimeException('The PrestaShop order is not awaiting RedEnlace payment.');
             }
 
+            $stage = 'order-history-state-change';
             $history = new OrderHistory();
             $history->id_order = (int) $order->id;
             $history->changeIdOrderState($targetStateId, $order);
             if (!$history->addWithemail()) {
                 throw new RuntimeException('Unable to add the RedEnlace order history entry.');
             }
+            $stage = 'synchronization-marker';
             if (!$this->repository->markOrderSynchronized((int) $lockedTransaction['id_redenlace_transaction'])) {
                 throw new RuntimeException('Unable to record RedEnlace order synchronization.');
             }
-            if (!$db->execute('COMMIT')) {
-                throw new RuntimeException('Unable to commit RedEnlace order synchronization.');
-            }
             return true;
         } catch (Exception $exception) {
-            $db->execute('ROLLBACK');
+            $this->logSynchronizationFailure($transactionId, $stage, $exception);
             throw $exception;
+        } finally {
+            if ($lockAcquired) {
+                $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lockName) . '\')');
+            }
         }
     }
 
+    /**
+     * Logs only the internal stage and exception class. Provider payloads,
+     * credentials, headers and exception messages are intentionally omitted.
+     *
+     * @param int $transactionId
+     * @param string $stage
+     * @param Exception $exception
+     * @return void
+     */
+    private function logSynchronizationFailure($transactionId, $stage, Exception $exception)
+    {
+        PrestaShopLogger::addLog(
+            'RedEnlace order synchronization failed at stage ' . $stage
+            . ' for transaction #' . (int) $transactionId
+            . ' (' . get_class($exception) . ').',
+            3,
+            null,
+            'Redenlace',
+            (int) $transactionId,
+            true
+        );
+    }
+
+    /**
+     * @param string $providerStatus
+     * @return int
+     */
     private function getTargetStateId($providerStatus)
     {
         if ($providerStatus === 'PAGADO') {
@@ -131,6 +172,10 @@ class RedEnlaceOrderSynchronizer
             && $this->normalizeAmount($order->total_paid_tax_incl) === $this->normalizeAmount($transaction['amount']);
     }
 
+    /**
+     * @param string|int|float $amount
+     * @return string
+     */
     private function normalizeAmount($amount)
     {
         $amount = trim((string) $amount);

@@ -16,6 +16,29 @@ class RedEnlaceTransactionRepository
     }
 
     /**
+     * @param int $orderId
+     * @return array|false
+     */
+    public function findByOrderId($orderId)
+    {
+        return Db::getInstance()->getRow(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'redenlace_transaction` WHERE id_order = ' . (int) $orderId
+        );
+    }
+
+    /**
+     * @param int $transactionId
+     * @return array|false
+     */
+    public function findById($transactionId)
+    {
+        return Db::getInstance()->getRow(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'redenlace_transaction` WHERE id_redenlace_transaction = '
+            . (int) $transactionId
+        );
+    }
+
+    /**
      * @param string $atcReference
      * @return array|false
      */

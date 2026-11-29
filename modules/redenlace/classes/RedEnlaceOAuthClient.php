@@ -11,8 +11,13 @@ class RedEnlaceOAuthClient
     /** @var array Request-local token cache; never persisted or logged. */
     private static $tokenCache = array();
 
+    /** @var string */
     private $tokenUrl;
+
+    /** @var string */
     private $clientId;
+
+    /** @var string */
     private $clientSecret;
 
     /**
@@ -35,6 +40,8 @@ class RedEnlaceOAuthClient
      * Creates a client from a RedEnlace environment base URL.
      *
      * @param string $baseUrl For example, the sandbox base URL from secure configuration.
+     * @param string $clientId OAuth client ID supplied by RedEnlace.
+     * @param string $clientSecret OAuth client secret supplied by RedEnlace.
      * @return RedEnlaceOAuthClient
      */
     public static function fromBaseUrl($baseUrl, $clientId, $clientSecret)
@@ -140,6 +147,10 @@ class RedEnlaceOAuthClient
         return $data;
     }
 
+    /**
+     * @param string $tokenUrl
+     * @return void
+     */
     private function assertTokenUrl($tokenUrl)
     {
         $url = is_string($tokenUrl) ? trim($tokenUrl) : '';
@@ -150,6 +161,11 @@ class RedEnlaceOAuthClient
         }
     }
 
+    /**
+     * @param string $credential
+     * @param string $name
+     * @return void
+     */
     private function assertCredential($credential, $name)
     {
         if (!is_string($credential) || trim($credential) === '') {

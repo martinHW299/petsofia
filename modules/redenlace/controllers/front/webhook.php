@@ -41,6 +41,11 @@ class RedenlaceWebhookModuleFrontController extends ModuleFrontController
         }
     }
 
+    /**
+     * @param int $status
+     * @param array $body
+     * @return void
+     */
     private function respond($status, array $body)
     {
         http_response_code((int) $status);
@@ -49,6 +54,11 @@ class RedenlaceWebhookModuleFrontController extends ModuleFrontController
         exit;
     }
 
+    /**
+     * @param string $message
+     * @param int $severity
+     * @return void
+     */
     private function log($message, $severity)
     {
         PrestaShopLogger::addLog($message, $severity, null, 'Redenlace', 0, true);
