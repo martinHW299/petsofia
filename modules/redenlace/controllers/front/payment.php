@@ -199,10 +199,13 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
         }
 
         $items = array();
+        $itemCount = 0;
         foreach ($order->getProducts() as $product) {
+            $quantity = isset($product['product_quantity']) ? (int) $product['product_quantity'] : 0;
+            $itemCount += $quantity;
             $items[] = array(
                 'name' => isset($product['product_name']) ? (string) $product['product_name'] : '',
-                'quantity' => isset($product['product_quantity']) ? (int) $product['product_quantity'] : 0,
+                'quantity' => $quantity,
                 'total' => Tools::displayPrice(
                     isset($product['total_price_tax_incl']) ? $product['total_price_tax_incl'] : 0,
                     $currency
@@ -213,6 +216,14 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
         return array(
             'order_reference' => $order->reference,
             'items' => $items,
+            'item_count' => $itemCount,
+            'subtotal' => Tools::displayPrice($order->total_products_wt, $currency),
+            'shipping' => (float) $order->total_shipping_tax_incl > 0
+                ? Tools::displayPrice($order->total_shipping_tax_incl, $currency) : null,
+            'wrapping' => (float) $order->total_wrapping_tax_incl > 0
+                ? Tools::displayPrice($order->total_wrapping_tax_incl, $currency) : null,
+            'discount' => (float) $order->total_discounts_tax_incl > 0
+                ? Tools::displayPrice($order->total_discounts_tax_incl, $currency) : null,
             'total' => Tools::displayPrice($order->total_paid_tax_incl, $currency)
         );
     }

@@ -6,6 +6,12 @@
 
 .redenlace-payment__qr-column {
     flex: 1 1 60%;
+    min-width: 0;
+}
+
+.redenlace-payment__qr-column img {
+    max-width: 100%;
+    height: auto;
 }
 
 .redenlace-payment__summary {
@@ -27,6 +33,10 @@
     font-size: .9rem;
 }
 
+.redenlace-payment__count {
+    margin: 1rem 0 0;
+}
+
 .redenlace-payment__items {
     margin: 1rem 0;
     padding: 0;
@@ -34,7 +44,7 @@
 }
 
 .redenlace-payment__items li,
-.redenlace-payment__total {
+.redenlace-payment__totals p {
     display: flex;
     justify-content: space-between;
     gap: 1rem;
@@ -54,6 +64,11 @@
     padding-top: 1rem;
     border-top: 2px solid #333;
     font-size: 1.1rem;
+}
+
+.redenlace-payment__totals p:not(.redenlace-payment__total) {
+    margin: 0;
+    padding: .4rem 0;
 }
 
 @media (max-width: 767px) {

@@ -24,6 +24,7 @@
         <aside class="redenlace-payment__summary" aria-label="{l s='Resumen de compra' mod='redenlace'}">
           <h2>{l s='Resumen de compra' mod='redenlace'}</h2>
           <p class="redenlace-payment__reference">{l s='Pedido' mod='redenlace'}: {$purchase.order_reference|escape:'htmlall':'UTF-8'}</p>
+          <p class="redenlace-payment__count">{$purchase.item_count|intval} {if $purchase.item_count == 1}{l s='artículo' mod='redenlace'}{else}{l s='artículos' mod='redenlace'}{/if}</p>
           <ul class="redenlace-payment__items">
             {foreach from=$purchase.items item=item}
               <li>
@@ -32,7 +33,13 @@
               </li>
             {/foreach}
           </ul>
-          <p class="redenlace-payment__total"><span>{l s='Total a pagar' mod='redenlace'}</span><strong>{$purchase.total|escape:'htmlall':'UTF-8'}</strong></p>
+          <div class="redenlace-payment__totals">
+            <p><span>{l s='Subtotal' mod='redenlace'}</span><span>{$purchase.subtotal|escape:'htmlall':'UTF-8'}</span></p>
+            {if $purchase.shipping}<p><span>{l s='Envío' mod='redenlace'}</span><span>{$purchase.shipping|escape:'htmlall':'UTF-8'}</span></p>{/if}
+            {if $purchase.wrapping}<p><span>{l s='Envoltorio' mod='redenlace'}</span><span>{$purchase.wrapping|escape:'htmlall':'UTF-8'}</span></p>{/if}
+            {if $purchase.discount}<p><span>{l s='Descuento' mod='redenlace'}</span><span>-{$purchase.discount|escape:'htmlall':'UTF-8'}</span></p>{/if}
+            <p class="redenlace-payment__total"><span>{l s='Total (impuestos inc.)' mod='redenlace'}</span><strong>{$purchase.total|escape:'htmlall':'UTF-8'}</strong></p>
+          </div>
         </aside>
       </div>
     {else}
