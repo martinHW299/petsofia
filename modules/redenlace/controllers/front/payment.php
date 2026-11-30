@@ -5,26 +5,87 @@ if (!defined('_PS_VERSION_')) {
 }
 
 require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceTransactionRepository.php';
+require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceOrderSynchronizer.php';
+require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceWebhookProcessor.php';
+require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceCartSnapshot.php';
+require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceCartAttemptService.php';
 
 /**
  * @property Redenlace $module
  */
 class RedenlacePaymentModuleFrontController extends ModuleFrontController
 {
+    public $auth = false;
+    public $guestAllowed = true;
     public $ssl = true;
 
     public function postProcess()
     {
-        if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST') {
+        if (!isset($_SERVER['REQUEST_METHOD']) || !in_array($_SERVER['REQUEST_METHOD'], array('GET', 'POST'), true)) {
             return;
         }
 
         try {
-            $this->assertCartContext();
-            $this->module->assertCheckoutConfiguration();
-            $transaction = $this->getOrCreateTransaction();
-            if ($transaction['status'] !== 'PENDIENTE' || empty($transaction['qr_base64'])) {
-                throw new RuntimeException('No QR is available for this transaction.');
+            if (!headers_sent()) {
+                header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+                header('Referrer-Policy: no-referrer');
+            }
+            if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+                $token = Tools::getValue('redenlace_token');
+                if (!is_string($token) || !hash_equals(Tools::getToken(false), $token)) {
+                    throw new RuntimeException('Invalid checkout token.');
+                }
+                $this->assertCartContext();
+                $this->module->assertCheckoutConfiguration();
+                $repository = new RedEnlaceTransactionRepository();
+                $service = new RedEnlaceCartAttemptService(
+                    $this->module, $repository,
+                    new RedEnlaceWebhookProcessor($this->module, $repository), new RedEnlaceCartSnapshot()
+                );
+                $transaction = $service->start($this->context->cart);
+                if ($transaction['status'] !== 'PENDIENTE' || empty($transaction['qr_base64'])) {
+                    throw new RuntimeException('No QR is available for this transaction.');
+                }
+                $cart = new Cart((int) $transaction['id_cart']);
+                $this->assertPaymentCart($cart, (string) $this->context->customer->secure_key);
+                $recoveryUrl = $this->context->link->getModuleLink($this->module->name, 'payment', array(
+                    'id_transaction' => (int) $transaction['id_redenlace_transaction'],
+                    'key' => $cart->secure_key
+                ), true);
+                if (!headers_sent()) {
+                    Tools::redirect($recoveryUrl);
+                    return;
+                }
+                PrestaShopLogger::addLog('RedEnlace payment redirect unavailable: headers already sent.', 2, null, 'Redenlace', 0, true);
+                $transaction['recovery_url'] = $recoveryUrl;
+            } else {
+                $repository = new RedEnlaceTransactionRepository();
+                $transactionId = (int) Tools::getValue('id_transaction');
+                $transaction = $transactionId > 0 ? $repository->findById($transactionId)
+                    : $repository->findByOrderId((int) Tools::getValue('id_order'));
+                if (!is_array($transaction) || empty($transaction['qr_base64'])) {
+                    throw new RuntimeException('No QR is available for this transaction.');
+                }
+                $cart = new Cart((int) $transaction['id_cart']);
+                $this->assertPaymentCart($cart, Tools::getValue('key'));
+                if (!empty($transaction['id_order'])) {
+                    $order = new Order((int) $transaction['id_order']);
+                    if (!Validate::isLoadedObject($order) || $order->module !== $this->module->name
+                        || (int) $order->id_cart !== (int) $cart->id) {
+                        throw new RuntimeException('Invalid payment order context.');
+                    }
+                }
+            }
+            $transaction['cart_changed'] = false;
+            if ($transaction['status'] === 'PENDIENTE' && !empty($transaction['cart_fingerprint'])) {
+                try {
+                    $snapshot = (new RedEnlaceCartSnapshot())->capture($cart);
+                    $transaction['cart_changed'] = !hash_equals((string) $transaction['cart_fingerprint'], $snapshot['fingerprint']);
+                } catch (Exception $exception) {
+                    // A missing, emptied or invalid cart must never expose an
+                    // earlier QR as if it represented the current purchase.
+                    $transaction['cart_changed'] = true;
+                }
             }
             $transaction['expires_at_unix'] = $this->getExpirationTimestamp($transaction);
             $transaction['expiry_countdown'] = $this->formatDuration(
@@ -35,27 +96,32 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
                 'status',
                 array(
                     'id_cart' => (int) $transaction['id_cart'],
-                    'id_order' => (int) $transaction['id_order'],
-                    'key' => $this->context->customer->secure_key
+                    'id_transaction' => (int) $transaction['id_redenlace_transaction'],
+                    'key' => $cart->secure_key
                 ),
                 true
             );
-            $transaction['confirmation_url'] = $this->context->link->getPageLink(
-                'order-confirmation',
-                true,
-                null,
-                'id_cart=' . (int) $transaction['id_cart']
-                . '&id_module=' . (int) $this->module->id
-                . '&id_order=' . (int) $transaction['id_order']
-                . '&key=' . rawurlencode($this->context->customer->secure_key)
-            );
+            $transaction['confirmation_url'] = '';
             $this->context->smarty->assign(array(
                 'transaction' => $transaction,
-                'purchase' => $this->getPurchaseSummary($transaction)
+                'purchase' => !empty($transaction['id_order'])
+                    ? $this->getPurchaseSummary($transaction) : $this->getCartPurchaseSummary($cart),
+                'checkout_url' => $this->context->link->getPageLink('order', true)
             ));
         } catch (Exception $exception) {
             $this->logInitiationFailure($exception);
-            $this->errors[] = $this->module->l('No fue posible iniciar el pago QR. Intenta nuevamente o elige otro método de pago.', 'payment');
+            $this->errors[] = $this->module->l('No fue posible iniciar o recuperar el pago QR. Revisa tu compra o contacta a la tienda antes de intentar otro pago.', 'payment');
+        }
+    }
+
+    /** @param Cart $cart @param mixed $key @return void */
+    private function assertPaymentCart(Cart $cart, $key)
+    {
+        $customer = $this->context->customer;
+        if (!Validate::isLoadedObject($cart) || !is_string($key) || $key === ''
+            || !hash_equals((string) $cart->secure_key, $key)
+            || (Validate::isLoadedObject($customer) && (int) $customer->id !== (int) $cart->id_customer)) {
+            throw new RuntimeException('Invalid payment cart context.');
         }
     }
 
@@ -91,67 +157,6 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
         }
     }
 
-    private function getOrCreateTransaction()
-    {
-        $repository = new RedEnlaceTransactionRepository();
-        $cart = $this->context->cart;
-        $transaction = $repository->findByCartId($cart->id);
-        if (is_array($transaction)) {
-            return $transaction;
-        }
-
-        $orderId = (int) Order::getIdByCartId($cart->id);
-        if ($orderId < 1) {
-            $this->module->validateOrder(
-                $cart->id,
-                $this->module->getPendingOrderStateId(),
-                $cart->getOrderTotal(true, Cart::BOTH),
-                $this->module->l('Pago mediante código QR', 'payment'),
-                null,
-                array(),
-                (int) $this->context->currency->id,
-                false,
-                $this->context->customer->secure_key
-            );
-            $orderId = (int) $this->module->currentOrder;
-        }
-        if ($orderId < 1) {
-            throw new RuntimeException('Unable to create the pending order.');
-        }
-
-        // ATC rejected alphanumeric references. The PrestaShop order ID is a
-        // unique numeric identifier and matches the documented example format.
-        $reference = (string) $orderId;
-        $amount = number_format($cart->getOrderTotal(true, Cart::BOTH), 2, '.', '');
-        if (!$repository->create($cart->id, $orderId, $reference, $amount, 'BOB')) {
-            throw new RuntimeException('Unable to persist the payment transaction.');
-        }
-
-        $client = RedEnlaceQRClient::fromBaseUrl(
-            $this->module->createOAuthClient(),
-            $this->module->getBaseUrl(),
-            Configuration::get(Redenlace::CONFIG_CLIENT_ID)
-        );
-        $result = $client->generate(array(
-            'glosa' => 'Pago de pedido ' . $orderId,
-            'moneda' => 'BOB',
-            'monto' => $amount,
-            'numeroReferencia' => $reference,
-            'vigencia' => (int) Configuration::get(Redenlace::CONFIG_QR_VALIDITY),
-            'idEstablecimiento' => (int) Configuration::get(Redenlace::CONFIG_ESTABLISHMENT_ID),
-            'nombreEstablecimiento' => Configuration::get(Redenlace::CONFIG_ESTABLISHMENT_NAME),
-            'webhook' => $this->module->getWebhookConfiguration()
-        ));
-        if (!$repository->markPending($cart->id, $result)) {
-            throw new RuntimeException('Unable to persist the generated QR transaction.');
-        }
-        $transaction = $repository->findByCartId($cart->id);
-        if (!is_array($transaction)) {
-            throw new RuntimeException('Unable to reload the QR transaction.');
-        }
-        return $transaction;
-    }
-
     /**
      * Produces an absolute server-derived expiry time for the browser timer.
      * Reloading the page therefore never restarts the QR validity period.
@@ -176,6 +181,37 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
         }
 
         return $createdAt + (int) Configuration::get(Redenlace::CONFIG_QR_VALIDITY);
+    }
+
+    /** @param Cart $cart @return array */
+    private function getCartPurchaseSummary(Cart $cart)
+    {
+        $currency = new Currency((int) $cart->id_currency);
+        if (!Validate::isLoadedObject($currency)) {
+            throw new RuntimeException('Unable to load the cart currency.');
+        }
+        $items = array();
+        $count = 0;
+        foreach ($cart->getProducts() as $product) {
+            $quantity = (int) $product['cart_quantity'];
+            $count += $quantity;
+            $items[] = array(
+                'name' => (string) $product['name'] . (!empty($product['attributes']) ? ' - ' . $product['attributes'] : ''),
+                'quantity' => $quantity,
+                'total' => Tools::displayPrice($product['total_wt'], $currency)
+            );
+        }
+        $shipping = $cart->getOrderTotal(true, Cart::ONLY_SHIPPING);
+        $wrapping = $cart->getOrderTotal(true, Cart::ONLY_WRAPPING);
+        $discount = $cart->getOrderTotal(true, Cart::ONLY_DISCOUNTS);
+        return array(
+            'order_reference' => '', 'items' => $items, 'item_count' => $count,
+            'subtotal' => Tools::displayPrice($cart->getOrderTotal(true, Cart::ONLY_PRODUCTS), $currency),
+            'shipping' => (float) $shipping > 0 ? Tools::displayPrice($shipping, $currency) : null,
+            'wrapping' => (float) $wrapping > 0 ? Tools::displayPrice($wrapping, $currency) : null,
+            'discount' => (float) $discount > 0 ? Tools::displayPrice($discount, $currency) : null,
+            'total' => Tools::displayPrice($cart->getOrderTotal(true, Cart::BOTH), $currency)
+        );
     }
 
     /**
@@ -250,9 +286,9 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
      */
     private function logInitiationFailure(Exception $exception)
     {
-        $message = preg_replace('/[\r\n]+/', ' ', $exception->getMessage());
         PrestaShopLogger::addLog(
-            'QR payment initiation failed for cart #' . (int) $this->context->cart->id . ': ' . $message,
+            'QR payment initiation failed for cart #' . (int) $this->context->cart->id
+            . ' (' . get_class($exception) . ').',
             3,
             null,
             'Cart',

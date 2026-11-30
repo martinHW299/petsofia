@@ -6,8 +6,8 @@ if (!defined('_PS_VERSION_')) {
 
 /**
  * Synchronizes an already verified RedEnlace payment with its PrestaShop
- * order. Terminal non-paid QR states receive their own visible, non-paid
- * PrestaShop order state.
+ * order. Verified cancellations and expirations use PrestaShop's configured
+ * cancellation state; their distinct reason remains on the QR transaction.
  */
 class RedEnlaceOrderSynchronizer
 {
@@ -47,11 +47,31 @@ class RedEnlaceOrderSynchronizer
         $lockName = '';
         $db = Db::getInstance();
         try {
-            if ($transactionId < 1 || empty($transaction['id_order'])) {
-                throw new RuntimeException('The RedEnlace transaction has no associated order.');
+            if ($transactionId < 1) {
+                throw new RuntimeException('The RedEnlace transaction is invalid.');
+            }
+            if (empty($transaction['id_order'])) {
+                if ($verified['estado'] === 'PENDIENTE' || $verified['estado'] === 'ERROR') {
+                    return false;
+                }
+                if ($verified['estado'] === 'CANCELADO' || $verified['estado'] === 'EXPIRADO') {
+                    if (!$this->repository->markOrderSynchronized($transactionId)) {
+                        throw new RuntimeException('Unable to record terminal QR processing.');
+                    }
+                    return true;
+                }
+                if ($verified['estado'] !== 'PAGADO' || empty($transaction['id_cart'])
+                    || empty($transaction['cart_fingerprint']) || empty($transaction['cart_snapshot'])) {
+                    throw new RuntimeException('Verified payment requires purchase review.');
+                }
+                require_once __DIR__ . '/RedEnlaceCartSnapshot.php';
+                require_once __DIR__ . '/RedEnlacePaidOrderCreator.php';
+                $stage = 'paid-cart-order-creation';
+                $creator = new RedEnlacePaidOrderCreator($this->module, $this->repository, new RedEnlaceCartSnapshot());
+                return $creator->create($transaction, $verified);
             }
             $targetStateId = $this->getTargetStateId($verified['estado']);
-            if ($targetStateId === 0) {
+            if ($verified['estado'] === 'PENDIENTE') {
                 return false;
             }
             $pendingStateId = $this->module->getPendingOrderStateId();
@@ -59,12 +79,11 @@ class RedEnlaceOrderSynchronizer
                 throw new RuntimeException('The RedEnlace order-state configuration is incomplete.');
             }
 
-            // MySQL advisory locks serialize duplicate callbacks on hosting
-            // setups where SELECT ... FOR UPDATE is not available through the
-            // PrestaShop database abstraction.
+            // Serialize all attempts of the same order, not just callbacks
+            // for a single transaction.
             $stage = 'transaction-advisory-lock';
-            $lockName = 'redenlace_transaction_' . $transactionId;
-            if ((int) $db->getValue('SELECT GET_LOCK(\'' . pSQL($lockName) . '\', 10)') !== 1) {
+            $lockName = 'redenlace_order_' . (int) $transaction['id_order'];
+            if ((int) $db->getValue('SELECT GET_LOCK(\'' . pSQL($lockName) . '\', 10)', false) !== 1) {
                 throw new RuntimeException('Unable to acquire the RedEnlace transaction lock.');
             }
             $lockAcquired = true;
@@ -94,8 +113,21 @@ class RedEnlaceOrderSynchronizer
             }
 
             $legacyPendingStateId = (int) Configuration::get('PS_OS_BANKWIRE');
-            if ((int) $order->current_state !== $pendingStateId && (int) $order->current_state !== $legacyPendingStateId) {
+            $legacyTerminalStates = array_filter(array(
+                (int) $this->module->getCancelledOrderStateId(),
+                (int) $this->module->getExpiredOrderStateId()
+            ));
+            $isVerifiedCancellation = $verified['estado'] === 'CANCELADO' || $verified['estado'] === 'EXPIRADO';
+            $isLegacyTerminal = $isVerifiedCancellation
+                && in_array((int) $order->current_state, $legacyTerminalStates, true);
+            if ((int) $order->current_state !== $pendingStateId
+                && (int) $order->current_state !== $legacyPendingStateId && !$isLegacyTerminal) {
                 throw new RuntimeException('The PrestaShop order is not awaiting RedEnlace payment.');
+            }
+
+            if ($verified['estado'] === 'CANCELADO' || $verified['estado'] === 'EXPIRADO') {
+                $stage = 'other-attempt-validation';
+                $this->assertNoOtherUnresolvedAttempts($lockedTransaction);
             }
 
             $stage = 'order-history-state-change';
@@ -111,11 +143,14 @@ class RedEnlaceOrderSynchronizer
             }
             return true;
         } catch (Exception $exception) {
+            if ($transactionId > 0) {
+                $this->repository->markForReview($transactionId);
+            }
             $this->logSynchronizationFailure($transactionId, $stage, $exception);
             throw $exception;
         } finally {
             if ($lockAcquired) {
-                $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lockName) . '\')');
+                $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lockName) . '\')', false);
             }
         }
     }
@@ -152,16 +187,33 @@ class RedEnlaceOrderSynchronizer
         if ($providerStatus === 'PAGADO') {
             return (int) Configuration::get('PS_OS_PAYMENT');
         }
-        if ($providerStatus === 'CANCELADO') {
-            return $this->module->getCancelledOrderStateId();
-        }
-        if ($providerStatus === 'EXPIRADO') {
-            return $this->module->getExpiredOrderStateId();
+        if ($providerStatus === 'CANCELADO' || $providerStatus === 'EXPIRADO') {
+            return (int) Configuration::get('PS_OS_CANCELED');
         }
         if ($providerStatus === 'ERROR') {
             return $this->module->getErrorOrderStateId();
         }
         return 0;
+    }
+
+    /**
+     * @param array $transaction
+     * @return void
+     */
+    private function assertNoOtherUnresolvedAttempts(array $transaction)
+    {
+        $attempts = $this->repository->findAllByCartId((int) $transaction['id_cart']);
+        if (!is_array($attempts)) {
+            throw new RuntimeException('Unable to inspect other RedEnlace payment attempts.');
+        }
+        foreach ($attempts as $attempt) {
+            if ((int) $attempt['id_redenlace_transaction'] === (int) $transaction['id_redenlace_transaction']) {
+                continue;
+            }
+            if (!in_array((string) $attempt['status'], array('CANCELADO', 'EXPIRADO'), true)) {
+                throw new RuntimeException('Another RedEnlace payment attempt requires reconciliation.');
+            }
+        }
     }
 
     private function matchesOrderAmountAndCurrency(Order $order, array $transaction)

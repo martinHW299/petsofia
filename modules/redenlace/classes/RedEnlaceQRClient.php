@@ -11,6 +11,7 @@ class RedEnlaceQRClient
 {
     const GENERATE_PATH = '/qr/simple/v2/generate';
     const VERIFY_PATH = '/qr/simple/v2/verify/';
+    const CANCEL_PATH = '/qr/simple/v2/cancel/';
     const DEFAULT_CONNECT_TIMEOUT = 10;
     const DEFAULT_TIMEOUT = 30;
     const MAX_QR_PNG_BYTES = 1048576;
@@ -24,6 +25,9 @@ class RedEnlaceQRClient
 
     /** @var string */
     private $verifyUrl;
+
+    /** @var string */
+    private $cancelUrl;
 
     /** @var string */
     private $clientId;
@@ -66,8 +70,10 @@ class RedEnlaceQRClient
         $this->oauthClient = $oauthClient;
         $this->generateUrl = trim($generateUrl);
         $this->verifyUrl = preg_replace('#/generate$#', '/verify/', $this->generateUrl);
-        if (!is_string($this->verifyUrl) || $this->verifyUrl === $this->generateUrl) {
-            throw new InvalidArgumentException('RedEnlace QR verification URL could not be determined.');
+        $this->cancelUrl = preg_replace('#/generate$#', '/cancel/', $this->generateUrl);
+        if (!is_string($this->verifyUrl) || $this->verifyUrl === $this->generateUrl
+            || !is_string($this->cancelUrl) || $this->cancelUrl === $this->generateUrl) {
+            throw new InvalidArgumentException('RedEnlace QR endpoint URLs could not be determined.');
         }
         $this->clientId = trim($clientId);
         $this->httpTransport = $httpTransport;
@@ -175,6 +181,54 @@ class RedEnlaceQRClient
             throw new RuntimeException('RedEnlace QR verification returned an invalid amount.');
         }
 
+        return array(
+            'estado' => (string) $data['estado'],
+            'importe' => (string) $data['importe'],
+            'moneda' => (string) $data['moneda'],
+            'numeroReferenciaOriginante' => (string) $data['numeroReferenciaOriginante'],
+            'numeroReferencia' => (string) $data['numeroReferencia']
+        );
+    }
+
+    /**
+     * Requests cancellation of a pending QR using its ATC reference. The
+     * caller must reconcile the result with verify before replacing a QR.
+     *
+     * @param string $atcReference
+     * @return array
+     */
+    public function cancel($atcReference)
+    {
+        if (!is_string($atcReference) || trim($atcReference) === '') {
+            throw new InvalidArgumentException('RedEnlace ATC reference is required for cancellation.');
+        }
+        $token = $this->oauthClient->getAccessToken();
+        if (!isset($token['access_token']) || !is_string($token['access_token']) || $token['access_token'] === '') {
+            throw new RuntimeException('RedEnlace OAuth did not provide an access token.');
+        }
+        $response = $this->sendRequest(array(
+            'access_token: ' . $token['access_token'],
+            'client_id: ' . $this->clientId,
+            'Content-Type: application/json',
+            'Accept: application/json'
+        ), '', $this->cancelUrl . rawurlencode(trim($atcReference)));
+        if ($response['status'] < 200 || $response['status'] >= 300) {
+            throw new RuntimeException('RedEnlace QR cancellation failed with HTTP status ' . $response['status'] . '.');
+        }
+        $body = json_decode($response['body'], true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($body)
+            || !isset($body['success']) || $body['success'] !== true
+            || !isset($body['data']) || !is_array($body['data'])) {
+            throw new RuntimeException('RedEnlace QR cancellation returned an invalid or unsuccessful response.');
+        }
+        $data = $body['data'];
+        foreach (array('estado', 'importe', 'moneda', 'numeroReferenciaOriginante', 'numeroReferencia') as $field) {
+            $this->assertRequiredScalar($data, $field);
+        }
+        if ($data['estado'] !== 'CANCELADO' || !is_numeric($data['importe'])
+            || !hash_equals(trim($atcReference), (string) $data['numeroReferencia'])) {
+            throw new RuntimeException('RedEnlace QR cancellation response does not match the requested QR.');
+        }
         return array(
             'estado' => (string) $data['estado'],
             'importe' => (string) $data['importe'],
@@ -320,10 +374,11 @@ class RedEnlaceQRClient
      * @param string $json
      * @return array
      */
-    private function sendRequest(array $headers, $json)
+    private function sendRequest(array $headers, $json, $url = null)
     {
+        $url = $url === null ? $this->generateUrl : $url;
         if ($this->httpTransport !== null) {
-            $response = call_user_func($this->httpTransport, $this->generateUrl, $headers, $json);
+            $response = call_user_func($this->httpTransport, $url, $headers, $json);
             return $this->validateTransportResponse($response);
         }
 
@@ -331,7 +386,7 @@ class RedEnlaceQRClient
             throw new RuntimeException('The PHP cURL extension is required for RedEnlace QR generation.');
         }
 
-        $ch = curl_init($this->generateUrl);
+        $ch = curl_init($url);
 
         if ($ch === false) {
             throw new RuntimeException('Unable to initialize the RedEnlace QR HTTP client.');

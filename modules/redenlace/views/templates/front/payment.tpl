@@ -1,13 +1,16 @@
 {extends file='page.tpl'}
 
 {block name='page_content'}
-  <section class="redenlace-payment" id="redenlace-payment">
+  <section class="redenlace-payment" id="redenlace-payment"{if isset($transaction.recovery_url)} data-recovery-url="{$transaction.recovery_url|escape:'htmlall':'UTF-8'}"{/if}>
     <h1>{l s='Paga mediante código QR' mod='redenlace'}</h1>
     {if isset($transaction)}
       <div class="redenlace-payment__layout">
         <div class="redenlace-payment__qr-column">
           <p>{l s='Escanea el código QR desde la aplicación de tu banco para pagar tu pedido.' mod='redenlace'}</p>
-          <p id="redenlace-qr-image"><img src="data:image/png;base64,{$transaction.qr_base64|escape:'htmlall':'UTF-8'}" alt="{l s='Código QR de pago' mod='redenlace'}"></p>
+          <p id="redenlace-qr-image"{if $transaction.status != 'PENDIENTE' || $transaction.expiry_countdown == '00:00:00' || $transaction.cart_changed} hidden{/if}><img src="data:image/png;base64,{$transaction.qr_base64|escape:'htmlall':'UTF-8'}" alt="{l s='Código QR de pago' mod='redenlace'}"></p>
+          {if $transaction.cart_changed}
+            <p>{l s='Tu carrito cambió. Vuelve al checkout para actualizar el pago.' mod='redenlace'} <a href="{$checkout_url|escape:'htmlall':'UTF-8'}">{l s='Volver al checkout' mod='redenlace'}</a></p>
+          {/if}
           <p class="redenlace-payment__expiry" id="redenlace-qr-expiry">
             {l s='Tiempo restante para pagar:' mod='redenlace'}
             <strong id="redenlace-qr-countdown" data-expires-at="{$transaction.expires_at_unix|intval}">{$transaction.expiry_countdown|escape:'htmlall':'UTF-8'}</strong>
@@ -15,7 +18,7 @@
           <p id="redenlace-qr-expired" hidden>
             {l s='Este código QR venció. No realices el pago con este código.' mod='redenlace'}
           </p>
-          <p id="redenlace-qr-waiting">{l s='La confirmación del pago se realizará de forma segura. No cierres esta página hasta completar el pago.' mod='redenlace'}</p>
+          <p id="redenlace-qr-waiting">{l s='La confirmación del pago se realizará de forma segura.' mod='redenlace'}</p>
           <div id="redenlace-payment-status" class="redenlace-payment__status" aria-live="polite" hidden
             data-status-url="{$transaction.status_url|escape:'htmlall':'UTF-8'}"
             data-confirmation-url="{$transaction.confirmation_url|escape:'htmlall':'UTF-8'}">
@@ -23,7 +26,7 @@
         </div>
         <aside class="redenlace-payment__summary" aria-label="{l s='Resumen de compra' mod='redenlace'}">
           <h2>{l s='Resumen de compra' mod='redenlace'}</h2>
-          <p class="redenlace-payment__reference">{l s='Pedido' mod='redenlace'}: {$purchase.order_reference|escape:'htmlall':'UTF-8'}</p>
+          {if $purchase.order_reference}<p class="redenlace-payment__reference">{l s='Pedido' mod='redenlace'}: {$purchase.order_reference|escape:'htmlall':'UTF-8'}</p>{/if}
           <p class="redenlace-payment__count">{$purchase.item_count|intval} {if $purchase.item_count == 1}{l s='artículo' mod='redenlace'}{else}{l s='artículos' mod='redenlace'}{/if}</p>
           <ul class="redenlace-payment__items">
             {foreach from=$purchase.items item=item}

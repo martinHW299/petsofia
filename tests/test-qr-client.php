@@ -48,7 +48,7 @@ function validRequest()
         'monto' => '10.00',
         'numeroReferencia' => 'ORDER-1001',
         'vigencia' => '300',
-        'idEstablecimiento' => 'EST-1',
+        'idEstablecimiento' => '1',
         'nombreEstablecimiento' => 'Petsofia',
         'webhook' => array(
             'url' => 'https://shop.example.test/webhook',
@@ -146,5 +146,30 @@ $incompleteResponseClient = new RedEnlaceQRClient(
 expectException(function () use ($incompleteResponseClient) {
     $incompleteResponseClient->generate(validRequest());
 }, 'Incomplete QR responses must be rejected.');
+
+$cancelUrl = null;
+$cancelResponse = array('success' => true, 'data' => array(
+    'estado' => 'CANCELADO', 'importe' => 10.50, 'moneda' => 'BOB',
+    'numeroReferenciaOriginante' => '1001', 'numeroReferencia' => 'ATC/42'
+));
+$cancelClient = new RedEnlaceQRClient(
+    new FakeRedEnlaceOAuthClient(),
+    'https://sandbox.example.test/qr/simple/v2/generate',
+    'test-client',
+    function ($url, $headers, $body) use (&$cancelUrl, &$cancelResponse) {
+        $cancelUrl = $url;
+        assertTrue(in_array('access_token: test-access-token', $headers, true), 'Cancellation must authenticate.');
+        assertTrue($body === '', 'Cancellation must not send a generation payload.');
+        return array('status' => 200, 'body' => json_encode($cancelResponse));
+    }
+);
+$cancelled = $cancelClient->cancel('ATC/42');
+assertTrue($cancelUrl === 'https://sandbox.example.test/qr/simple/v2/cancel/ATC%2F42', 'Cancellation must use the encoded ATC reference.');
+assertTrue($cancelled['estado'] === 'CANCELADO', 'Cancellation response must be normalized.');
+$cancelResponse['data']['numeroReferencia'] = 'different';
+expectException(function () use ($cancelClient) { $cancelClient->cancel('ATC/42'); }, 'Mismatched cancellation references must be rejected.');
+$cancelResponse['success'] = false;
+expectException(function () use ($cancelClient) { $cancelClient->cancel('ATC/42'); }, 'Unsuccessful cancellation must be rejected.');
+expectException(function () use ($cancelClient) { $cancelClient->cancel(''); }, 'Cancellation requires an ATC reference.');
 
 echo "RedEnlace QR client simulated tests passed." . PHP_EOL;

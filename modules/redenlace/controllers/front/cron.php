@@ -42,6 +42,11 @@ class RedenlaceCronModuleFrontController extends ModuleFrontController
         }
     }
 
+    /**
+     * @param int $status
+     * @param array $body
+     * @return void
+     */
     private function respond($status, array $body)
     {
         http_response_code((int) $status);

@@ -431,6 +431,28 @@ Usar índices únicos donde corresponda; no almacenar tokens ni el secreto webho
 
 ## 15. Conciliación programada del módulo
 
+La recuperación de la página usa el identificador del pedido y su clave de
+seguridad; el navegador no confirma ni modifica el estado del pago. La
+conciliación programada sigue siendo necesaria cuando el cliente cierra la
+página. La creación con respuesta perdida y sin referencia ATC requiere
+revisión: no se debe generar otro QR automáticamente sin confirmar con ATC
+cómo recuperar la transacción y garantizar que no haya dos cobros posibles.
+El módulo aún no ofrece un reintento automático después de un QR terminal.
+
+Pruebas locales aisladas (Node.js para la interfaz):
+
+```sh
+php tests/test-qr-client.php
+php tests/test-pending-reconciler.php
+php tests/test-payment-order-validation.php
+php tests/test-cancel-reconcile.php
+php tests/test-retry-policy.php
+node tests/test-payment-ui.js
+```
+
+Estas pruebas no sustituyen una prueba completa de checkout y conciliación en
+PrestaShop 1.7.8.2 con credenciales Sandbox y la versión PHP del servidor.
+
 Además del webhook, el módulo expone un endpoint de conciliación para recuperar
 notificaciones perdidas y completar sincronizaciones que fallaron temporalmente.
 No sustituye al webhook: consulta `verify` exclusivamente desde el servidor.
@@ -447,5 +469,12 @@ curl --fail --silent --show-error --max-time 60 -X POST \
 ```
 
 El endpoint procesa como máximo 50 transacciones por ejecución y no devuelve
-datos de pago. Un `200` indica que el proceso se ejecutó; revisar los logs de
-PrestaShop cuando la respuesta reporte fallos.
+datos de pago. Los pedidos pendientes con más de 15 minutos y sin referencia
+ATC pasan a **Pago QR RedEnlace requiere revisión**; este estado no afirma que
+el pago haya fallado, no cancela el QR y requiere investigación con ATC antes
+de reintentar. El proceso comparte el bloqueo del carrito con la generación.
+La respuesta informa `processed`, `failed` y `review`; un `200` indica que el
+proceso se ejecutó, no que todas las transacciones hayan sido conciliadas.
+Revise los logs de PrestaShop cuando `failed` sea mayor que cero y compruebe
+que el cron termina dentro del tiempo permitido por el hosting. Sin un cron
+activo, el módulo no puede actualizar pedidos abandonados por sí solo.

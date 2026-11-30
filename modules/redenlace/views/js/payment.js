@@ -7,6 +7,14 @@ document.addEventListener('DOMContentLoaded', function () {
     var expiry = document.getElementById('redenlace-qr-expiry');
     var waiting = document.getElementById('redenlace-qr-waiting');
 
+    // If PHP could not send a Location header, leave the POST history entry
+    // through a same-origin GET so a refresh does not resubmit checkout.
+    var recoveryUrl = payment ? payment.getAttribute('data-recovery-url') : '';
+    if (recoveryUrl) {
+        window.location.replace(recoveryUrl);
+        return;
+    }
+
     if (!countdown) {
         return;
     }
@@ -29,9 +37,10 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         var messages = {
             PAGADO: 'Pago confirmado. Serás redirigido a la confirmación de tu pedido.',
-            CANCELADO: 'El pago fue cancelado. Puedes volver al checkout para intentar nuevamente.',
-            EXPIRADO: 'El código QR venció. Puedes volver al checkout para generar un nuevo código.',
-            ERROR: 'No fue posible confirmar el pago. Revisa tu pedido o intenta nuevamente.'
+            REVISION: 'Recibimos una confirmación de pago que requiere revisión. Contacta a la tienda antes de intentar otro pago.',
+            CANCELADO: 'El pago fue cancelado. Contacta a la tienda para revisar tu pedido.',
+            EXPIRADO: 'El código QR venció. Contacta a la tienda para revisar tu pedido.',
+            ERROR: 'No fue posible confirmar el pago. Contacta a la tienda para revisar tu pedido.'
         };
         if (!messages[status]) {
             return;
@@ -82,6 +91,9 @@ document.addEventListener('DOMContentLoaded', function () {
             return response.json();
         }).then(function (result) {
             if (result && typeof result.status === 'string') {
+                if (result.status === 'PAGADO' && typeof result.confirmation_url === 'string' && result.confirmation_url) {
+                    statusMessage.setAttribute('data-confirmation-url', result.confirmation_url);
+                }
                 showStatus(result.status);
             }
         }).catch(function () {
@@ -100,6 +112,9 @@ document.addEventListener('DOMContentLoaded', function () {
 
         countdown.textContent = pad(hours) + ':' + pad(minutes) + ':' + pad(seconds);
         if (remaining === 0) {
+            if (qrImage) {
+                qrImage.hidden = true;
+            }
             if (expiredMessage) {
                 expiredMessage.hidden = false;
             }

@@ -25,6 +25,7 @@ class Redenlace extends PaymentModule
     const CONFIG_CANCELLED_ORDER_STATE = 'REDENLACE_CANCELLED_ORDER_STATE';
     const CONFIG_EXPIRED_ORDER_STATE = 'REDENLACE_EXPIRED_ORDER_STATE';
     const CONFIG_ERROR_ORDER_STATE = 'REDENLACE_ERROR_ORDER_STATE';
+    const CONFIG_REVIEW_ORDER_STATE = 'REDENLACE_REVIEW_ORDER_STATE';
     const WEBHOOK_HEADER_NAME = 'X-RedEnlace-Webhook-Token';
     const SANDBOX_BASE_URL = 'https://atcgwapitest.redenlace.com.bo/sandbox/';
     const PRODUCTION_BASE_URL = 'https://api.redenlace.com.bo/';
@@ -33,7 +34,7 @@ class Redenlace extends PaymentModule
     {
         $this->name = 'redenlace';
         $this->tab = 'payments_gateways';
-        $this->version = '0.5.0';
+        $this->version = '0.8.0';
         $this->author = 'LogicaTI';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -49,6 +50,7 @@ class Redenlace extends PaymentModule
             && $this->registerHook('paymentOptions')
             && $this->registerHook('paymentReturn')
             && $this->installTransactionTable()
+            && $this->installReconciliationLeaseTable()
             && $this->installOrderStates()
             && Configuration::updateValue(self::CONFIG_ENABLED, false)
             && Configuration::updateValue(self::CONFIG_ENVIRONMENT, 'sandbox')
@@ -63,12 +65,22 @@ class Redenlace extends PaymentModule
         $option = new PrestaShop\PrestaShop\Core\Payment\PaymentOption();
         $option->setCallToActionText($this->l('Pagar mediante código QR'));
         $option->setAction($this->context->link->getModuleLink($this->name, 'payment', array(), true));
+        $option->setInputs(array('redenlace_token' => array(
+            'name' => 'redenlace_token', 'type' => 'hidden', 'value' => Tools::getToken(false)
+        )));
         return array($option);
     }
 
     public function hookPaymentReturn($params)
     {
-        return $this->active ? $this->l('Tu pago QR está pendiente de confirmación.') : '';
+        if (!$this->active) {
+            return '';
+        }
+        if (isset($params['order']) && $params['order'] instanceof Order
+            && (int) $params['order']->current_state === (int) Configuration::get('PS_OS_PAYMENT')) {
+            return $this->l('Tu pago QR ha sido confirmado.');
+        }
+        return $this->l('Tu pago QR está pendiente de confirmación.');
     }
 
     public function getContent()
@@ -258,7 +270,15 @@ class Redenlace extends PaymentModule
 
     private function installTransactionTable()
     {
-        return Db::getInstance()->execute('CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'redenlace_transaction` (`id_redenlace_transaction` INT UNSIGNED NOT NULL AUTO_INCREMENT, `id_cart` INT UNSIGNED NOT NULL, `id_order` INT UNSIGNED NOT NULL, `originating_reference` VARCHAR(100) NOT NULL, `atc_reference` VARCHAR(100) DEFAULT NULL, `amount` DECIMAL(20,6) NOT NULL, `currency` CHAR(3) NOT NULL, `status` VARCHAR(32) NOT NULL, `expires_at` VARCHAR(64) DEFAULT NULL, `qr_base64` MEDIUMTEXT DEFAULT NULL, `order_synced_at` DATETIME DEFAULT NULL, `date_add` DATETIME NOT NULL, `date_upd` DATETIME NOT NULL, PRIMARY KEY (`id_redenlace_transaction`), UNIQUE KEY `redenlace_cart` (`id_cart`), UNIQUE KEY `redenlace_originating_reference` (`originating_reference`), UNIQUE KEY `redenlace_atc_reference` (`atc_reference`)) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8;');
+        return Db::getInstance()->execute('CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'redenlace_transaction` (`id_redenlace_transaction` INT UNSIGNED NOT NULL AUTO_INCREMENT, `id_cart` INT UNSIGNED NOT NULL, `id_order` INT UNSIGNED DEFAULT NULL, `originating_reference` VARCHAR(100) NOT NULL, `atc_reference` VARCHAR(100) DEFAULT NULL, `amount` DECIMAL(20,6) NOT NULL, `currency` CHAR(3) NOT NULL, `status` VARCHAR(32) NOT NULL, `processing_state` VARCHAR(24) NOT NULL DEFAULT \'PENDING\', `verified_at` DATETIME DEFAULT NULL, `processing_error` VARCHAR(64) DEFAULT NULL, `retry_count` INT UNSIGNED NOT NULL DEFAULT 0, `next_retry_at` DATETIME DEFAULT NULL, `expires_at` VARCHAR(64) DEFAULT NULL, `qr_base64` MEDIUMTEXT DEFAULT NULL, `cart_fingerprint` CHAR(64) DEFAULT NULL, `cart_snapshot` LONGTEXT DEFAULT NULL, `order_synced_at` DATETIME DEFAULT NULL, `date_add` DATETIME NOT NULL, `date_upd` DATETIME NOT NULL, PRIMARY KEY (`id_redenlace_transaction`), KEY `redenlace_cart` (`id_cart`), UNIQUE KEY `redenlace_originating_reference` (`originating_reference`), UNIQUE KEY `redenlace_atc_reference` (`atc_reference`)) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8;');
+    }
+
+    /** @return bool */
+    public function installReconciliationLeaseTable()
+    {
+        return Db::getInstance()->execute('CREATE TABLE IF NOT EXISTS `' . _DB_PREFIX_ . 'redenlace_lease` ('
+            . '`lease_name` VARCHAR(64) NOT NULL, `owner_token` CHAR(64) NOT NULL, '
+            . '`expires_at` DATETIME NOT NULL, PRIMARY KEY (`lease_name`)) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8;');
     }
 
     /**
@@ -272,7 +292,8 @@ class Redenlace extends PaymentModule
         return $this->installOrderState(self::CONFIG_PENDING_ORDER_STATE, 'Pendiente de pago QR RedEnlace', '#4169E1')
             && $this->installOrderState(self::CONFIG_CANCELLED_ORDER_STATE, 'Pago QR RedEnlace cancelado', '#d39e00')
             && $this->installOrderState(self::CONFIG_EXPIRED_ORDER_STATE, 'Pago QR RedEnlace expirado', '#d39e00')
-            && $this->installOrderState(self::CONFIG_ERROR_ORDER_STATE, 'Error en pago QR RedEnlace', '#c82333');
+            && $this->installOrderState(self::CONFIG_ERROR_ORDER_STATE, 'Error en pago QR RedEnlace', '#c82333')
+            && $this->installOrderState(self::CONFIG_REVIEW_ORDER_STATE, 'Pago QR RedEnlace requiere revisión', '#a65e00');
     }
 
     public function installPendingOrderState()
@@ -329,6 +350,11 @@ class Redenlace extends PaymentModule
     public function getErrorOrderStateId()
     {
         return $this->getOrderStateId(self::CONFIG_ERROR_ORDER_STATE);
+    }
+
+    public function getReviewOrderStateId()
+    {
+        return $this->getOrderStateId(self::CONFIG_REVIEW_ORDER_STATE);
     }
 
     private function getOrderStateId($configurationKey)

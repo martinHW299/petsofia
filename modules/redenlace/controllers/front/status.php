@@ -48,21 +48,22 @@ class RedenlaceStatusModuleFrontController extends ModuleFrontController
             $this->respond(405, array('status' => null));
         }
 
-        $order = $this->getRequestedOrder();
-        if (!Validate::isLoadedObject($order)
-            || $order->module !== $this->module->name
-            || !hash_equals((string) $order->secure_key, (string) Tools::getValue('key'))) {
-            $this->respond(403, array('status' => null));
-        }
-
-        $customer = $this->context->customer;
-        if (Validate::isLoadedObject($customer) && (int) $customer->id !== (int) $order->id_customer) {
-            $this->respond(403, array('status' => null));
-        }
-
-        $transaction = (new RedEnlaceTransactionRepository())->findByOrderId((int) $order->id);
-        if (!is_array($transaction) || (int) $transaction['id_cart'] !== (int) $order->id_cart) {
+        $repository = new RedEnlaceTransactionRepository();
+        $transactionId = (int) Tools::getValue('id_transaction');
+        $transaction = $transactionId > 0 ? $repository->findById($transactionId)
+            : $repository->findByOrderId((int) Tools::getValue('id_order'));
+        if (!is_array($transaction) || (int) $transaction['id_cart'] !== (int) Tools::getValue('id_cart')) {
             $this->respond(404, array('status' => null));
+        }
+        $cart = new Cart((int) $transaction['id_cart']);
+        $key = Tools::getValue('key');
+        if (!Validate::isLoadedObject($cart) || !is_string($key) || $key === ''
+            || !hash_equals((string) $cart->secure_key, $key)) {
+            $this->respond(403, array('status' => null));
+        }
+        $customer = $this->context->customer;
+        if (Validate::isLoadedObject($customer) && (int) $customer->id !== (int) $cart->id_customer) {
+            $this->respond(403, array('status' => null));
         }
 
         $allowedStates = array('PENDIENTE', 'PAGADO', 'CANCELADO', 'EXPIRADO', 'ERROR');
@@ -72,9 +73,15 @@ class RedenlaceStatusModuleFrontController extends ModuleFrontController
         }
 
         if ($status === 'PAGADO' && !$this->isOrderPaidAndSynchronized($transaction)) {
-            $this->respond(200, array('status' => 'CONFIRMANDO'));
+            $this->respond(200, array('status' => isset($transaction['processing_state'])
+                && $transaction['processing_state'] === 'REVIEW' ? 'REVISION' : 'CONFIRMANDO'));
         }
-
+        if ($status === 'PAGADO') {
+            $url = $this->context->link->getPageLink('order-confirmation', true, null,
+                'id_cart=' . (int) $cart->id . '&id_module=' . (int) $this->module->id
+                . '&id_order=' . (int) $transaction['id_order'] . '&key=' . rawurlencode($cart->secure_key));
+            $this->respond(200, array('status' => $status, 'confirmation_url' => $url));
+        }
         $this->respond(200, array('status' => $status));
     }
 

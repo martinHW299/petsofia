@@ -20,6 +20,11 @@ class RedEnlaceWebhookProcessor
     /** @var RedEnlaceOrderSynchronizer */
     private $orderSynchronizer;
 
+    /**
+     * @param Redenlace $module
+     * @param RedEnlaceTransactionRepository|null $repository
+     * @param RedEnlaceOrderSynchronizer|null $orderSynchronizer
+     */
     public function __construct($module, $repository = null, $orderSynchronizer = null)
     {
         if (!$module instanceof Redenlace) {
@@ -64,7 +69,40 @@ class RedEnlaceWebhookProcessor
         }
 
         $atcReference = $this->extractAtcReference($payload);
+        $this->recoverReferenceIfNecessary($atcReference);
         return $this->reconcile($atcReference);
+    }
+
+    /**
+     * Recover a lost generate response only after ATC confirms the originating
+     * reference, amount and currency. The webhook body is not payment proof.
+     *
+     * @param string $atcReference
+     * @return void
+     */
+    private function recoverReferenceIfNecessary($atcReference)
+    {
+        if (is_array($this->repository->findByAtcReference($atcReference))) {
+            return;
+        }
+        $client = RedEnlaceQRClient::fromBaseUrl($this->module->createOAuthClient(),
+            $this->module->getBaseUrl(), Configuration::get(Redenlace::CONFIG_CLIENT_ID));
+        $verified = $client->verify($atcReference);
+        $transaction = $this->repository->findByOriginatingReference($verified['numeroReferenciaOriginante']);
+        if (!is_array($transaction) || $transaction['status'] !== 'INITIALIZING'
+            || !empty($transaction['atc_reference'])) {
+            throw new RedEnlaceWebhookException('Webhook transaction was not found.', 404);
+        }
+        $candidate = $transaction;
+        $candidate['atc_reference'] = $atcReference;
+        $this->assertMatchesTransaction($candidate, $verified, $atcReference);
+        if (!$this->repository->attachRecoveredReference((int) $transaction['id_redenlace_transaction'], $atcReference)) {
+            throw new RuntimeException('Unable to recover the ATC reference.');
+        }
+        $reloaded = $this->repository->findById((int) $transaction['id_redenlace_transaction']);
+        if (!is_array($reloaded) || !hash_equals($atcReference, (string) $reloaded['atc_reference'])) {
+            throw new RuntimeException('The recovered ATC reference could not be confirmed.');
+        }
     }
 
     /**
@@ -81,6 +119,75 @@ class RedEnlaceWebhookProcessor
             throw new RedEnlaceWebhookException('Webhook transaction was not found.', 404);
         }
 
+        // Serialize provider verification through the order update, so an older
+        // response cannot overwrite a newer webhook or scheduled verification.
+        $db = Db::getInstance();
+        $lockName = 'redenlace_verify_' . (int) $transaction['id_redenlace_transaction'];
+        if ((int) $db->getValue('SELECT GET_LOCK(\'' . pSQL($lockName) . '\', 40)', false) !== 1) {
+            throw new RuntimeException('Unable to acquire the RedEnlace verification lock.');
+        }
+        try {
+            return $this->reconcileLocked($atcReference);
+        } finally {
+            $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lockName) . '\')', false);
+        }
+    }
+
+    /**
+     * Cancel a known QR only after verification, then verify again. A failed
+     * cancellation can mean the QR was paid concurrently; never treat an
+     * exception or an unverified response as permission for a new payment.
+     *
+     * @param string $atcReference
+     * @return array Verified status after the cancellation attempt.
+     */
+    public function cancelAndReconcile($atcReference)
+    {
+        $transaction = $this->repository->findByAtcReference($atcReference);
+        if (!is_array($transaction)) {
+            throw new RedEnlaceWebhookException('Webhook transaction was not found.', 404);
+        }
+        $db = Db::getInstance();
+        $lockName = 'redenlace_verify_' . (int) $transaction['id_redenlace_transaction'];
+        if ((int) $db->getValue('SELECT GET_LOCK(\'' . pSQL($lockName) . '\', 40)', false) !== 1) {
+            throw new RuntimeException('Unable to acquire the RedEnlace verification lock.');
+        }
+        try {
+            $result = $this->reconcileLocked($atcReference);
+            if ($result['status'] !== 'PENDIENTE') {
+                return $result;
+            }
+            $client = RedEnlaceQRClient::fromBaseUrl(
+                $this->module->createOAuthClient(),
+                $this->module->getBaseUrl(),
+                Configuration::get(Redenlace::CONFIG_CLIENT_ID)
+            );
+            $cancelError = null;
+            try {
+                $client->cancel($atcReference);
+            } catch (Exception $exception) {
+                $cancelError = $exception;
+            }
+            $result = $this->reconcileLocked($atcReference);
+            if ($result['status'] === 'PENDIENTE') {
+                throw new RuntimeException('RedEnlace QR cancellation was not confirmed.', 0, $cancelError);
+            }
+            return $result;
+        } finally {
+            $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lockName) . '\')', false);
+        }
+    }
+
+    /**
+     * @param string $atcReference
+     * @return array
+     */
+    private function reconcileLocked($atcReference)
+    {
+        $transaction = $this->repository->findByAtcReference($atcReference);
+        if (!is_array($transaction)) {
+            throw new RedEnlaceWebhookException('Webhook transaction was not found.', 404);
+        }
         $client = RedEnlaceQRClient::fromBaseUrl(
             $this->module->createOAuthClient(),
             $this->module->getBaseUrl(),
@@ -95,11 +202,23 @@ class RedEnlaceWebhookProcessor
         )) {
             throw new RuntimeException('Unable to persist the verified RedEnlace status.');
         }
+        $current = $this->repository->findById((int) $transaction['id_redenlace_transaction']);
+        if (!is_array($current)) {
+            throw new RuntimeException('Unable to reload the verified RedEnlace status.');
+        }
+        if ($current['status'] === 'PAGADO' && $verified['estado'] !== 'PAGADO') {
+            return array('atc_reference' => $atcReference, 'status' => 'PAGADO');
+        }
         $this->orderSynchronizer->synchronize($transaction, $verified);
 
         return array('atc_reference' => $atcReference, 'status' => $verified['estado']);
     }
 
+    /**
+     * @param array $server
+     * @param string $headerName
+     * @return mixed
+     */
     private function getHeader(array $server, $headerName)
     {
         $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $headerName));
@@ -118,6 +237,12 @@ class RedEnlaceWebhookProcessor
         return trim((string) $reference);
     }
 
+    /**
+     * @param array $transaction
+     * @param array $verified
+     * @param string $atcReference
+     * @return void
+     */
     private function assertMatchesTransaction(array $transaction, array $verified, $atcReference)
     {
         $allowedStates = array('PENDIENTE', 'PAGADO', 'CANCELADO', 'EXPIRADO', 'ERROR');
@@ -135,6 +260,9 @@ class RedEnlaceWebhookProcessor
 
     /**
      * Compares decimal values without using floating-point arithmetic.
+     *
+     * @param string|int|float $amount
+     * @return string
      */
     private function normalizeAmount($amount)
     {
@@ -157,6 +285,10 @@ class RedEnlaceWebhookException extends RuntimeException
     /** @var int */
     public $httpStatus;
 
+    /**
+     * @param string $message
+     * @param int $httpStatus
+     */
     public function __construct($message, $httpStatus)
     {
         parent::__construct($message);
