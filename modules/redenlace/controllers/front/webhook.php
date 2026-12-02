@@ -33,9 +33,11 @@ class RedenlaceWebhookModuleFrontController extends ModuleFrontController
             $this->log('RedEnlace webhook verified for ATC reference ' . $result['atc_reference'] . ' with state ' . $result['status'] . '.', 1);
             $this->respond(200, array('received' => true));
         } catch (RedEnlaceWebhookException $exception) {
+            RedEnlaceFileLogger::write('webhook_rejected', 0, (int) $exception->httpStatus);
             $this->log('RedEnlace webhook rejected: HTTP ' . (int) $exception->httpStatus . '.', 2);
             $this->respond($exception->httpStatus, array('received' => false));
         } catch (Exception $exception) {
+            RedEnlaceFileLogger::write('webhook_processing_failed', 0);
             $this->log('RedEnlace webhook could not be processed.', 3);
             $this->respond(500, array('received' => false));
         }

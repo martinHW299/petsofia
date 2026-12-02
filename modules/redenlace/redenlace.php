@@ -7,6 +7,7 @@ if (!defined('_PS_VERSION_')) {
 require_once __DIR__ . '/classes/RedEnlaceOAuthClient.php';
 require_once __DIR__ . '/classes/RedEnlaceQRClient.php';
 require_once __DIR__ . '/classes/RedEnlaceSecretStorage.php';
+require_once __DIR__ . '/classes/RedEnlaceFileLogger.php';
 
 class Redenlace extends PaymentModule
 {
@@ -21,6 +22,7 @@ class Redenlace extends PaymentModule
     const CONFIG_WEBHOOK_KEY = 'REDENLACE_WEBHOOK_KEY';
     const CONFIG_WEBHOOK_VALUE = 'REDENLACE_WEBHOOK_VALUE';
     const CONFIG_CRON_TOKEN = 'REDENLACE_CRON_TOKEN';
+    const CONFIG_LOG_PATH = 'REDENLACE_LOG_PATH';
     const CONFIG_PENDING_ORDER_STATE = 'REDENLACE_PENDING_ORDER_STATE';
     const CONFIG_CANCELLED_ORDER_STATE = 'REDENLACE_CANCELLED_ORDER_STATE';
     const CONFIG_EXPIRED_ORDER_STATE = 'REDENLACE_EXPIRED_ORDER_STATE';
@@ -34,7 +36,7 @@ class Redenlace extends PaymentModule
     {
         $this->name = 'redenlace';
         $this->tab = 'payments_gateways';
-        $this->version = '0.8.0';
+        $this->version = '0.9.0';
         $this->author = 'LogicaTI';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -49,6 +51,7 @@ class Redenlace extends PaymentModule
         return parent::install()
             && $this->registerHook('paymentOptions')
             && $this->registerHook('paymentReturn')
+            && $this->registerHook('displayAdminOrderMain')
             && $this->installTransactionTable()
             && $this->installReconciliationLeaseTable()
             && $this->installOrderStates()
@@ -85,6 +88,9 @@ class Redenlace extends PaymentModule
 
     public function getContent()
     {
+        if (Tools::isSubmit('submitRedenlaceOrderVerify')) {
+            return $this->processOrderVerification();
+        }
         if (!$this->canViewConfiguration()) {
             return $this->displayError($this->l('No tienes permiso para acceder a esta configuración.'));
         }
@@ -95,6 +101,91 @@ class Redenlace extends PaymentModule
             $output = $this->processOAuthTest();
         }
         return $output . $this->renderConfigurationForm();
+    }
+
+    /** Show an authorized employee the current attempt in the order. */
+    public function hookDisplayAdminOrderMain($params)
+    {
+        if (!$this->canAccessOrders('view')) {
+            return '';
+        }
+        $orderId = isset($params['id_order']) ? (int) $params['id_order'] : 0;
+        $order = new Order($orderId);
+        if (!$this->canAccessOrder($order)) {
+            return '';
+        }
+        require_once __DIR__ . '/classes/RedEnlaceTransactionRepository.php';
+        $repository = new RedEnlaceTransactionRepository();
+        $transaction = $repository->findByOrderId($orderId);
+        $html = '<div class="panel"><h3>' . $this->l('Pago QR RedEnlace') . '</h3>';
+        if (!is_array($transaction)) {
+            return $html . '<p>' . $this->l('No hay un intento QR asociado. El pedido requiere revisión.') . '</p></div>';
+        }
+        $html .= '<p>' . $this->l('Estado del intento:') . ' '
+            . Tools::safeOutput((string) $transaction['status']) . '</p><p>'
+            . $this->l('Procesamiento:') . ' ' . Tools::safeOutput((string) $transaction['processing_state']) . '</p>';
+        if (empty($transaction['atc_reference'])) {
+            return $html . '<p>' . $this->l('La referencia ATC no está disponible. El intento requiere revisión.') . '</p></div>';
+        }
+        if ($this->canAccessOrders('edit')) {
+            $url = $this->context->link->getAdminLink('AdminModules', true, array(), array('configure' => $this->name));
+            $html .= '<form method="post" action="' . Tools::safeOutput($url) . '">'
+                . '<input type="hidden" name="token" value="' . Tools::safeOutput(Tools::getAdminTokenLite('AdminModules')) . '">'
+                . '<input type="hidden" name="id_order" value="' . (int) $orderId . '">'
+                . '<input type="hidden" name="id_redenlace_transaction" value="' . (int) $transaction['id_redenlace_transaction'] . '">'
+                . '<button class="btn btn-default" type="submit" name="submitRedenlaceOrderVerify" value="1">'
+                . $this->l('Consultar pago QR') . '</button></form>';
+        }
+        return $html . '</div>';
+    }
+
+    private function processOrderVerification()
+    {
+        if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST'
+            || !$this->canAccessOrders('edit') || !$this->isValidAdminToken()) {
+            return $this->displayError($this->l('No tienes permiso para consultar este pago.'));
+        }
+        $order = new Order((int) Tools::getValue('id_order'));
+        if (!$this->canAccessOrder($order)) {
+            return $this->displayError($this->l('No se pudo acceder al pedido.'));
+        }
+        require_once __DIR__ . '/classes/RedEnlaceTransactionRepository.php';
+        require_once __DIR__ . '/classes/RedEnlaceOrderSynchronizer.php';
+        require_once __DIR__ . '/classes/RedEnlaceWebhookProcessor.php';
+        $repository = new RedEnlaceTransactionRepository();
+        $transaction = $repository->findById((int) Tools::getValue('id_redenlace_transaction'));
+        if (!is_array($transaction) || (int) $transaction['id_order'] !== (int) $order->id
+            || empty($transaction['atc_reference'])) {
+            return $this->displayError($this->l('El intento QR no está disponible para consulta.'));
+        }
+        if (!$repository->claimStatusVerification((int) $transaction['id_redenlace_transaction'])) {
+            return $this->displayError($this->l('La consulta no está disponible todavía. Inténtalo más tarde.'));
+        }
+        try {
+            $processor = new RedEnlaceWebhookProcessor($this, $repository);
+            $result = $processor->reconcile((string) $transaction['atc_reference']);
+            return $this->displayConfirmation($this->l('Consulta completada. Estado: ') . Tools::safeOutput($result['status']));
+        } catch (Exception $exception) {
+            RedEnlaceFileLogger::write('admin_verification_failed', (int) $transaction['id_redenlace_transaction']);
+            PrestaShopLogger::addLog('RedEnlace administrative verification failed for transaction #'
+                . (int) $transaction['id_redenlace_transaction'] . ' (' . get_class($exception) . ' at '
+                . basename($exception->getFile()) . ':' . (int) $exception->getLine() . ').', 2, null, 'Redenlace', (int) $transaction['id_redenlace_transaction'], true);
+            return $this->displayError($this->l('No fue posible verificar el pago. Revisa la incidencia antes de reintentar.'));
+        } finally {
+            $repository->postponeStatusVerification((int) $transaction['id_redenlace_transaction']);
+        }
+    }
+
+    private function canAccessOrders($action)
+    {
+        return isset($this->context->employee) && Validate::isLoadedObject($this->context->employee)
+            && $this->context->employee->can($action, 'AdminOrders');
+    }
+
+    private function canAccessOrder(Order $order)
+    {
+        return Validate::isLoadedObject($order) && $order->module === $this->name
+            && in_array((int) $order->id_shop, array_map('intval', Shop::getContextListShopID()), true);
     }
 
     public function getBaseUrl()
@@ -197,18 +288,17 @@ class Redenlace extends PaymentModule
         $establishmentName = trim((string) Tools::getValue(self::CONFIG_ESTABLISHMENT_NAME));
         $validity = trim((string) Tools::getValue(self::CONFIG_QR_VALIDITY));
         $webhookUrl = trim((string) Tools::getValue(self::CONFIG_WEBHOOK_URL));
-        $cronToken = (string) Tools::getValue(self::CONFIG_CRON_TOKEN);
+        $logPath = trim((string) Tools::getValue(self::CONFIG_LOG_PATH));
         if (!in_array($environment, array('sandbox', 'production'), true) || $clientId === ''
             || !ctype_digit($establishmentId) || (int) $establishmentId < 1 || $establishmentName === ''
             || !ctype_digit($validity) || (int) $validity < 1 || !$this->isValidHttpsUrl($webhookUrl)) {
             return $this->displayError($this->l('Revisa los campos obligatorios de la configuración.'));
         }
-        if ($cronToken !== '' && (strlen($cronToken) < 32 || strlen($cronToken) > 255)) {
-            return $this->displayError($this->l('El token del Cron debe tener entre 32 y 255 caracteres.'));
+        if ($logPath !== '' && !RedEnlaceFileLogger::isUsablePath($logPath)) {
+            return $this->displayError($this->l('La ruta del log debe ser un archivo existente, escribible por PHP, privado y fuera de la raíz pública.'));
         }
         try {
             $storedSecret = $clientSecret !== '' ? (new RedEnlaceSecretStorage())->encrypt($clientSecret) : Configuration::get(self::CONFIG_CLIENT_SECRET);
-            $storedCronToken = $cronToken !== '' ? (new RedEnlaceSecretStorage())->encrypt($cronToken) : Configuration::get(self::CONFIG_CRON_TOKEN);
         } catch (Exception $exception) {
             return $this->displayError($this->l('No se pudo almacenar el Client Secret de forma segura.'));
         }
@@ -222,11 +312,8 @@ class Redenlace extends PaymentModule
             && Configuration::updateValue(self::CONFIG_ESTABLISHMENT_ID, $establishmentId)
             && Configuration::updateValue(self::CONFIG_ESTABLISHMENT_NAME, $establishmentName)
             && Configuration::updateValue(self::CONFIG_QR_VALIDITY, (int) $validity)
-            && Configuration::updateValue(self::CONFIG_WEBHOOK_URL, $webhookUrl);
-        if ($cronToken !== '') {
-            $configurationSaved = $configurationSaved
-                && Configuration::updateValue(self::CONFIG_CRON_TOKEN, $storedCronToken);
-        }
+            && Configuration::updateValue(self::CONFIG_WEBHOOK_URL, $webhookUrl)
+            && Configuration::updateValue(self::CONFIG_LOG_PATH, $logPath);
         if (!$configurationSaved) {
             return $this->displayError($this->l('No se pudo guardar la configuración.'));
         }
@@ -258,7 +345,9 @@ class Redenlace extends PaymentModule
         $html .= '<fieldset><legend>' . $this->l('Credenciales de RedEnlace') . '</legend>' . $this->textInput(self::CONFIG_CLIENT_ID, 'redenlace_client_id', $this->l('Client ID'), Configuration::get(self::CONFIG_CLIENT_ID), 'text') . $this->textInput(self::CONFIG_CLIENT_SECRET, 'redenlace_client_secret', $this->l('Client Secret'), '', 'password', false) . '<p class="help-block">' . $this->l('El secreto está cifrado y nunca se muestra. Déjalo vacío para conservar el valor guardado.') . '</p></fieldset>';
         $html .= '<fieldset><legend>' . $this->l('Datos del establecimiento') . '</legend>' . $this->textInput(self::CONFIG_ESTABLISHMENT_ID, 'redenlace_establishment_id', $this->l('ID del establecimiento'), Configuration::get(self::CONFIG_ESTABLISHMENT_ID), 'number') . $this->textInput(self::CONFIG_ESTABLISHMENT_NAME, 'redenlace_establishment_name', $this->l('Nombre del establecimiento'), Configuration::get(self::CONFIG_ESTABLISHMENT_NAME), 'text') . '</fieldset>';
         $html .= '<fieldset><legend>' . $this->l('Configuración del pago') . '</legend>' . $this->textInput(self::CONFIG_QR_VALIDITY, 'redenlace_qr_validity', $this->l('Vigencia del QR (segundos)'), Configuration::get(self::CONFIG_QR_VALIDITY) ?: 300, 'number') . $this->textInput(self::CONFIG_WEBHOOK_URL, 'redenlace_webhook_url', $this->l('URL pública HTTPS del webhook'), Configuration::get(self::CONFIG_WEBHOOK_URL), 'url') . '<p class="help-block">' . $this->l('El secreto del webhook se genera automáticamente, se guarda cifrado y nunca se muestra.') . '</p><p class="help-block">' . $this->l('Validar los límites permitidos con ATC.') . '</p></fieldset>';
-        $html .= '<fieldset><legend>' . $this->l('Conciliación programada') . '</legend>' . $this->textInput(self::CONFIG_CRON_TOKEN, 'redenlace_cron_token', $this->l('Token del Cron'), '', 'password', false) . '<p class="help-block">' . $this->l('Configura este token en el header X-RedEnlace-Cron-Token del Cron. Déjalo vacío para conservar el valor guardado.') . '</p></fieldset>';
+        $html .= '<fieldset><legend>' . $this->l('Diagnóstico opcional') . '</legend>'
+            . $this->textInput(self::CONFIG_LOG_PATH, 'redenlace_log_path', $this->l('Ruta absoluta del archivo de log'), Configuration::get(self::CONFIG_LOG_PATH), 'text', false)
+            . '<p class="help-block">' . $this->l('Usa un archivo existente fuera de la raíz pública, privado y escribible por PHP. Déjalo vacío para desactivar el archivo.') . '</p></fieldset>';
         $html .= '<input type="hidden" name="token" value="' . Tools::safeOutput($token) . '"><div class="panel-footer"><button type="submit" name="submitRedenlaceConfiguration" class="btn btn-default pull-right"><i class="process-icon-save"></i> ' . $this->l('Guardar configuración') . '</button><button type="submit" name="submitRedenlaceOAuthTest" class="btn btn-default"><i class="icon-plug"></i> ' . $this->l('Probar conexión con RedEnlace') . '</button></div></div></form>';
         return $html;
     }

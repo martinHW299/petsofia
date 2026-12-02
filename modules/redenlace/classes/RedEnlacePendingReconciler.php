@@ -92,7 +92,9 @@ class RedEnlacePendingReconciler
                 ++$result['failed'];
                 $this->repository->touchReconciliationAttempt((int) $transaction['id_redenlace_transaction']);
                 PrestaShopLogger::addLog(
-                    'RedEnlace reconciliation failed for transaction #' . (int) $transaction['id_redenlace_transaction'] . '.',
+                    'RedEnlace reconciliation failed for transaction #' . (int) $transaction['id_redenlace_transaction']
+                    . ' (' . get_class($exception) . ' at ' . basename($exception->getFile())
+                    . ':' . (int) $exception->getLine() . ').',
                     2,
                     null,
                     'Redenlace',

@@ -7,10 +7,18 @@ if (!defined('_PS_VERSION_')) {
 /** Materializes a verified payment using the native PrestaShop order flow. */
 class RedEnlacePaidOrderCreator
 {
+    /** @var Redenlace */
     private $module;
+    /** @var RedEnlaceTransactionRepository */
     private $repository;
+    /** @var RedEnlaceCartSnapshot */
     private $snapshots;
 
+    /**
+     * @param Redenlace $module
+     * @param RedEnlaceTransactionRepository $repository
+     * @param RedEnlaceCartSnapshot $snapshots
+     */
     public function __construct($module, $repository, $snapshots)
     {
         $this->module = $module;

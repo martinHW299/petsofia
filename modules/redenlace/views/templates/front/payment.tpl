@@ -46,7 +46,12 @@
         </aside>
       </div>
     {else}
-      <p>{l s='No se pudo generar un QR para este pago.' mod='redenlace'}</p>
+      {if isset($redenlace_pending_order_reference)}
+        <p>{l s='Tu pedido está registrado:' mod='redenlace'} {$redenlace_pending_order_reference|escape:'htmlall':'UTF-8'}</p>
+        <p>{l s='El QR no está disponible. Contacta a la tienda antes de intentar otro pago.' mod='redenlace'}</p>
+      {else}
+        <p>{l s='No se pudo generar un QR para este pago.' mod='redenlace'}</p>
+      {/if}
     {/if}
   </section>
 {/block}

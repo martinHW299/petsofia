@@ -4,7 +4,7 @@ if (!defined('_PS_VERSION_')) {
     exit;
 }
 
-/** Initiates or recovers a QR for a cart without creating an order. */
+/** Initiates or recovers a QR for a cart and its pending order. */
 class RedEnlaceCartAttemptService
 {
     /** @var Redenlace */
@@ -52,11 +52,11 @@ class RedEnlaceCartAttemptService
                 $cart = new Cart((int) $cart->id);
                 if (!Validate::isLoadedObject($cart) || (int) $cart->id_customer !== $customerId
                     || !hash_equals($secureKey, (string) $cart->secure_key)
-                    || (int) Order::getIdByCartId($cart->id) > 0
-                    || $cart->checkQuantities() !== true || $cart->checkProductsAccess() !== false
-                    || $cart->isAllProductsInStock() !== true
-                    || $cart->checkAllProductsAreStillAvailableInThisState() !== true
-                    || $cart->checkAllProductsHaveMinimalQuantities() !== true) {
+                    || ((int) Order::getIdByCartId($cart->id) < 1
+                        && ($cart->checkQuantities() !== true || $cart->checkProductsAccess() !== false
+                            || $cart->isAllProductsInStock() !== true
+                            || $cart->checkAllProductsAreStillAvailableInThisState() !== true
+                            || $cart->checkAllProductsHaveMinimalQuantities() !== true))) {
                     throw new RuntimeException('The cart is no longer eligible for QR payment.');
                 }
                 $snapshot = $this->snapshots->capture($cart);
@@ -84,7 +84,8 @@ class RedEnlaceCartAttemptService
                     }
                 }
                 if ($pending === null) {
-                    $newAttempt = $this->prepareAttempt($cart, $snapshot);
+                    $order = $this->getOrCreatePendingOrder($cart, $attempts);
+                    $newAttempt = $this->prepareAttempt($cart, $snapshot, $order);
                 } elseif ($verifiedId === (int) $pending['id_redenlace_transaction']
                     && hash_equals((string) $pending['cart_fingerprint'], $snapshot['fingerprint'])
                     && !empty($pending['qr_base64'])) {
@@ -95,7 +96,21 @@ class RedEnlaceCartAttemptService
             }
 
             if ($newAttempt !== null) {
-                return $this->generateAttempt($cart, $snapshot, $newAttempt);
+                try {
+                    return $this->generateAttempt($cart, $snapshot, $newAttempt);
+                } catch (Exception $exception) {
+                    try {
+                        $this->markUncertainAttemptForReview($newAttempt['attempt']);
+                    } catch (Exception $reviewException) {
+                        if (class_exists('RedEnlaceFileLogger', false)) {
+                            RedEnlaceFileLogger::write('generation_review_failed', (int) $newAttempt['attempt']['id_redenlace_transaction']);
+                        }
+                        PrestaShopLogger::addLog('RedEnlace could not flag generation review for transaction #'
+                            . (int) $newAttempt['attempt']['id_redenlace_transaction'] . '.', 3,
+                            null, 'Redenlace', (int) $newAttempt['attempt']['id_redenlace_transaction'], true);
+                    }
+                    throw $exception;
+                }
             }
 
             // Never hold the cart lock during verification: a paid callback
@@ -119,7 +134,49 @@ class RedEnlaceCartAttemptService
         throw new RuntimeException('Unable to reconcile QR attempts for this cart.');
     }
 
-    private function prepareAttempt(Cart $cart, array $snapshot)
+    /** Flag only a still-unresolved generation, serialized with order updates. */
+    private function markUncertainAttemptForReview(array $attempt)
+    {
+        $transactionId = (int) $attempt['id_redenlace_transaction'];
+        $orderId = isset($attempt['id_order']) ? (int) $attempt['id_order'] : 0;
+        if ($transactionId < 1 || $orderId < 1) {
+            return;
+        }
+        $db = Db::getInstance();
+        $lock = 'redenlace_order_' . $orderId;
+        if ((int) $db->getValue('SELECT GET_LOCK(\'' . pSQL($lock) . '\', 10)', false) !== 1) {
+            throw new RuntimeException('Unable to acquire the order review lock.');
+        }
+        try {
+            if (!$this->repository->markGenerationUncertain($transactionId)) {
+                throw new RuntimeException('Unable to flag the uncertain QR attempt.');
+            }
+            $current = $this->repository->findById($transactionId);
+            if (!is_array($current) || $current['status'] !== 'INITIALIZING'
+                || !empty($current['atc_reference']) || $current['processing_state'] !== 'REVIEW'
+                || (int) $current['id_order'] !== $orderId) {
+                return;
+            }
+            $order = new Order($orderId);
+            $reviewState = (int) $this->module->getReviewOrderStateId();
+            if (!Validate::isLoadedObject($order) || $order->module !== $this->module->name
+                || (int) $order->id_cart !== (int) $current['id_cart']
+                || (int) $order->current_state !== (int) $this->module->getPendingOrderStateId()
+                || $reviewState < 1) {
+                return;
+            }
+            $history = new OrderHistory();
+            $history->id_order = $orderId;
+            $history->changeIdOrderState($reviewState, $order);
+            if (!$history->add()) {
+                throw new RuntimeException('Unable to record the order review state.');
+            }
+        } finally {
+            $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lock) . '\')', false);
+        }
+    }
+
+    private function prepareAttempt(Cart $cart, array $snapshot, Order $order)
     {
         $currency = new Currency((int) $cart->id_currency);
         if (!Validate::isLoadedObject($currency) || $currency->iso_code !== 'BOB') {
@@ -132,7 +189,7 @@ class RedEnlaceCartAttemptService
         // Numeric references were accepted by ATC. A collision is rejected by
         // the local unique index and no gateway request is sent in that case.
         $reference = (string) random_int(100000000, 999999999);
-        if (!$this->repository->createCartAttempt($cart->id, $reference, $amount, $snapshot)) {
+        if (!$this->repository->createCartAttempt($cart->id, $reference, $amount, $snapshot, $order->id)) {
             throw new RuntimeException('Unable to persist the payment attempt.');
         }
         $attempt = $this->repository->findByOriginatingReference($reference);
@@ -140,6 +197,68 @@ class RedEnlaceCartAttemptService
             throw new RuntimeException('Unable to reload the payment attempt.');
         }
         return array('attempt' => $attempt, 'amount' => $amount, 'reference' => $reference);
+    }
+
+    /** Called under the cart lock. Never recover an incomplete unknown order. */
+    private function getOrCreatePendingOrder(Cart $cart, array $attempts)
+    {
+        $db = Db::getInstance();
+        $orders = $db->executeS('SELECT id_order FROM `' . _DB_PREFIX_ . 'orders` WHERE id_cart = '
+            . (int) $cart->id, true, false);
+        if (!is_array($orders) || count($orders) > 1) {
+            throw new RuntimeException('The cart orders require review.');
+        }
+        if (!$orders) {
+            $packages = $cart->getPackageList();
+            if (!is_array($packages)) {
+                throw new RuntimeException('Unable to inspect cart packages.');
+            }
+            $count = 0;
+            foreach ($packages as $addressPackages) {
+                if (!is_array($addressPackages)) {
+                    throw new RuntimeException('Invalid cart packages.');
+                }
+                $count += count($addressPackages);
+            }
+            if ($count !== 1) {
+                throw new RuntimeException('This payment method requires a single package.');
+            }
+            $state = (int) $this->module->getPendingOrderStateId();
+            if ($state < 1) {
+                throw new RuntimeException('The pending payment state is unavailable.');
+            }
+            $this->module->validateOrder((int) $cart->id, $state,
+                (float) $cart->getOrderTotal(true, Cart::BOTH), $this->module->l('Pago mediante código QR'),
+                null, array(), (int) $cart->id_currency, false, (string) $cart->secure_key);
+            $orders = $db->executeS('SELECT id_order FROM `' . _DB_PREFIX_ . 'orders` WHERE id_cart = '
+                . (int) $cart->id, true, false);
+            if (!is_array($orders) || count($orders) !== 1) {
+                throw new RuntimeException('The created order requires review.');
+            }
+        } else {
+            // A previously created order without a linked attempt can be the
+            // result of an interrupted validateOrder call; do not guess.
+            $linked = false;
+            foreach ($attempts as $attempt) {
+                if (!empty($attempt['id_order']) && (int) $attempt['id_order'] === (int) $orders[0]['id_order']) {
+                    $linked = true;
+                }
+            }
+            if (!$linked) {
+                throw new RuntimeException('An earlier order requires review.');
+            }
+        }
+        $order = new Order((int) $orders[0]['id_order']);
+        if (!Validate::isLoadedObject($order) || (int) $order->id_cart !== (int) $cart->id
+            || (int) $order->id_customer !== (int) $cart->id_customer
+            || (int) $order->id_currency !== (int) $cart->id_currency
+            || $order->module !== $this->module->name
+            || (int) $order->current_state !== (int) $this->module->getPendingOrderStateId()
+            || number_format((float) $order->total_paid_tax_incl, 2, '.', '')
+                !== number_format((float) $cart->getOrderTotal(true, Cart::BOTH), 2, '.', '')) {
+            throw new RuntimeException('The pending order requires review.');
+        }
+        return $order;
     }
 
     private function generateAttempt(Cart $cart, array $snapshot, array $prepared)

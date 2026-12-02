@@ -20,13 +20,23 @@ class Currency
 class Order
 {
     public static $state = 15;
+    public static $payments = array();
+    public static $invoices = array();
     public $id;
     public $id_cart = 9;
     public $id_currency = 1;
     public $module = 'redenlace';
     public $total_paid_tax_incl = '10.00';
+    public $total_paid_real = '10.00';
     public $current_state;
     public function __construct($id) { $this->id = $id; $this->current_state = self::$state; }
+    public function getOrderPaymentCollection() { return self::$payments; }
+    public function getInvoicesCollection() { return self::$invoices; }
+    public function addOrderPayment($amount, $method, $reference)
+    {
+        self::$payments[] = (object) array('transaction_id' => $reference, 'amount' => $amount, 'id_currency' => 1);
+        return true;
+    }
 }
 class OrderHistory
 {
@@ -46,6 +56,7 @@ class Redenlace
     public function getCancelledOrderStateId() { return 15; }
     public function getExpiredOrderStateId() { return 16; }
     public function getErrorOrderStateId() { return 17; }
+    public function getReviewOrderStateId() { return 18; }
 }
 class RedEnlaceTransactionRepository
 {
@@ -80,5 +91,46 @@ try {
     fwrite(STDERR, "Another pending attempt must prevent cancellation.\n"); exit(1);
 } catch (RuntimeException $expected) {
     if (Order::$state !== 14 || $repository->review !== 1) { exit(1); }
+}
+Order::$state = 2;
+$repository->transaction['status'] = 'PAGADO';
+$repository->transaction['atc_reference'] = 'atc-1';
+try {
+    $service->synchronize($repository->transaction, array('estado' => 'PAGADO'));
+    fwrite(STDERR, "A paid state alone must not establish a verified payment.\n"); exit(1);
+} catch (RuntimeException $expected) {
+    if ($repository->review !== 2) { exit(1); }
+}
+Order::$payments = array((object) array('transaction_id' => 'atc-1', 'amount' => '10.00', 'id_currency' => 1));
+if (!$service->synchronize($repository->transaction, array('estado' => 'PAGADO'))) {
+    fwrite(STDERR, "A single matching verified payment should be accepted.\n"); exit(1);
+}
+Order::$payments[] = Order::$payments[0];
+try {
+    $service->synchronize($repository->transaction, array('estado' => 'PAGADO'));
+    fwrite(STDERR, "Duplicate payment records must require review.\n"); exit(1);
+} catch (RuntimeException $expected) {
+    if ($repository->review !== 3) { exit(1); }
+}
+Order::$state = 14;
+Order::$payments = array();
+if (!$service->synchronize($repository->transaction, array('estado' => 'PAGADO'))
+    || Order::$state !== 2 || count(Order::$payments) !== 1) {
+    fwrite(STDERR, "A verified pending order should register one matching payment.\n"); exit(1);
+}
+Order::$state = 18;
+Order::$payments = array();
+if (!$service->synchronize($repository->transaction, array('estado' => 'PAGADO'))
+    || Order::$state !== 2 || count(Order::$payments) !== 1) {
+    fwrite(STDERR, "A verified payment can be processed from the review state.\n"); exit(1);
+}
+Order::$state = 14;
+Order::$payments = array();
+Order::$invoices = array((object) array('id' => 10));
+try {
+    $service->synchronize($repository->transaction, array('estado' => 'PAGADO'));
+    fwrite(STDERR, "An existing invoice must require review before creating a payment.\n"); exit(1);
+} catch (RuntimeException $expected) {
+    if (Order::$state !== 14 || count(Order::$payments) !== 0) { exit(1); }
 }
 echo "Legacy order synchronization tests passed.\n";

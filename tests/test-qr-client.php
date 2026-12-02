@@ -122,6 +122,28 @@ $httpErrorClient = new RedEnlaceQRClient(
 expectException(function () use ($httpErrorClient) {
     $httpErrorClient->generate(validRequest());
 }, 'HTTP errors must be rejected.');
+try {
+    $httpErrorClient->generate(validRequest());
+    fail('HTTP failures must expose a safe status code.');
+} catch (RedEnlaceQRHttpException $exception) {
+    assertTrue($exception->getCode() === 500, 'The HTTP status was not preserved.');
+}
+
+$throttledClient = new RedEnlaceQRClient(
+    new FakeRedEnlaceOAuthClient(),
+    'https://sandbox.example.test/qr/simple/v2/generate',
+    'test-client',
+    function () {
+        return array('status' => 429, 'body' => '{}', 'retry_after' => 120);
+    }
+);
+try {
+    $throttledClient->generate(validRequest());
+    fail('A throttled QR request must fail.');
+} catch (RedEnlaceQRHttpException $exception) {
+    assertTrue($exception->getCode() === 429 && $exception->getRetryAfterSeconds() === 120,
+        'The HTTP status and safe retry interval must be preserved.');
+}
 
 $invalidJsonClient = new RedEnlaceQRClient(
     new FakeRedEnlaceOAuthClient(),

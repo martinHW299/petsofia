@@ -5,10 +5,12 @@ if (!defined('_PS_VERSION_')) {
 }
 
 require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceTransactionRepository.php';
+require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceOrderSynchronizer.php';
+require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceWebhookProcessor.php';
 
 /**
- * Returns the already verified payment state for the current customer's cart.
- * It deliberately does not call RedEnlace or disclose transaction details.
+ * Returns the payment state for the current customer's cart. Provider
+ * verification is rate-limited and always performed on the server.
  *
  * @property Redenlace $module
  */
@@ -66,6 +68,12 @@ class RedenlaceStatusModuleFrontController extends ModuleFrontController
             $this->respond(403, array('status' => null));
         }
 
+        $this->verifyIfDue($repository, $transaction);
+        $transaction = $repository->findById($transactionId > 0 ? $transactionId : (int) $transaction['id_redenlace_transaction']);
+        if (!is_array($transaction)) {
+            $this->respond(404, array('status' => null));
+        }
+
         $allowedStates = array('PENDIENTE', 'PAGADO', 'CANCELADO', 'EXPIRADO', 'ERROR');
         $status = isset($transaction['status']) ? (string) $transaction['status'] : '';
         if (!in_array($status, $allowedStates, true)) {
@@ -109,6 +117,39 @@ class RedenlaceStatusModuleFrontController extends ModuleFrontController
             && (int) $order->id_cart === (int) $transaction['id_cart']
             && $order->module === $this->module->name
             && (int) $order->current_state === (int) Configuration::get('PS_OS_PAYMENT');
+    }
+
+    /** Limit ordinary verification requests per attempt, including failures. */
+    private function verifyIfDue(RedEnlaceTransactionRepository $repository, array $transaction)
+    {
+        if (empty($transaction['atc_reference']) || !in_array($transaction['status'], array('PENDIENTE', 'PAGADO'), true)
+            || ($transaction['status'] === 'PAGADO' && !empty($transaction['order_synced_at']))) {
+            return;
+        }
+        $db = Db::getInstance();
+        $id = (int) $transaction['id_redenlace_transaction'];
+        $lock = 'redenlace_poll_' . $id;
+        if ((int) $db->getValue('SELECT GET_LOCK(\'' . pSQL($lock) . '\', 0)', false) !== 1) {
+            return;
+        }
+        try {
+            if (!$repository->claimStatusVerification($id)) {
+                return;
+            }
+            try {
+                $processor = new RedEnlaceWebhookProcessor($this->module, $repository);
+                $processor->reconcile((string) $transaction['atc_reference']);
+            } catch (Exception $exception) {
+                RedEnlaceFileLogger::write('status_verification_failed', $id);
+                PrestaShopLogger::addLog('RedEnlace status verification failed for transaction #' . $id
+                    . ' (' . get_class($exception) . ' at ' . basename($exception->getFile())
+                    . ':' . (int) $exception->getLine() . ').', 2, null, 'Redenlace', $id, true);
+            } finally {
+                $repository->postponeStatusVerification($id);
+            }
+        } finally {
+            $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lock) . '\')', false);
+        }
     }
 
     private function getRequestedOrder()

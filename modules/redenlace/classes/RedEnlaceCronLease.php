@@ -7,6 +7,7 @@ if (!defined('_PS_VERSION_')) {
 /** A renewable database lease; it does not hold a database lock over HTTP. */
 class RedEnlaceCronLease
 {
+    /** @var string|null */
     private $token;
 
     /** @return bool */

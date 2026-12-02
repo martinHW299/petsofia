@@ -7,6 +7,37 @@ if (!defined('_PS_VERSION_')) {
 class RedEnlaceTransactionRepository
 {
     /**
+     * Reserve a server-side verification slot shared by browser requests.
+     *
+     * @param int $transactionId
+     * @return bool
+     */
+    public function claimStatusVerification($transactionId)
+    {
+        $db = Db::getInstance();
+        if (!$db->execute('UPDATE `' . _DB_PREFIX_ . 'redenlace_transaction`'
+            . ' SET next_retry_at = DATE_ADD(NOW(), INTERVAL 1 MINUTE)'
+            . ' WHERE id_redenlace_transaction = ' . (int) $transactionId
+            . ' AND (next_retry_at IS NULL OR next_retry_at <= NOW())')) {
+            return false;
+        }
+        return (int) $db->Affected_Rows() === 1;
+    }
+
+    /**
+     * Keep the interval after verification, even if reconciliation reset it.
+     *
+     * @param int $transactionId
+     * @return bool
+     */
+    public function postponeStatusVerification($transactionId)
+    {
+        return Db::getInstance()->execute('UPDATE `' . _DB_PREFIX_ . 'redenlace_transaction`'
+            . ' SET next_retry_at = GREATEST(COALESCE(next_retry_at, NOW()), DATE_ADD(NOW(), INTERVAL 1 MINUTE))'
+            . ' WHERE id_redenlace_transaction = ' . (int) $transactionId);
+    }
+
+    /**
      * @param int $cartId
      * @return array|false
      */
@@ -238,7 +269,7 @@ class RedEnlaceTransactionRepository
      * @param array $snapshot
      * @return bool
      */
-    public function createCartAttempt($cartId, $reference, $amount, array $snapshot)
+    public function createCartAttempt($cartId, $reference, $amount, array $snapshot, $orderId = null)
     {
         if (!isset($snapshot['fingerprint'], $snapshot['data'])
             || preg_match('/^[a-f0-9]{64}$/', $snapshot['fingerprint']) !== 1) {
@@ -250,6 +281,7 @@ class RedEnlaceTransactionRepository
         }
         return Db::getInstance()->insert('redenlace_transaction', array(
             'id_cart' => (int) $cartId,
+            'id_order' => $orderId === null ? null : (int) $orderId,
             'originating_reference' => pSQL($reference),
             'amount' => pSQL($amount),
             'currency' => 'BOB',
@@ -276,7 +308,13 @@ class RedEnlaceTransactionRepository
         ), 'id_redenlace_transaction = ' . (int) $transactionId . ' AND status = \'PAGADO\' AND (id_order IS NULL OR id_order = 0)');
     }
 
-    /** Attach an ATC reference recovered from an authenticated verification. */
+    /**
+     * Attach an ATC reference recovered from an authenticated verification.
+     *
+     * @param int $transactionId
+     * @param string $reference
+     * @return bool
+     */
     public function attachRecoveredReference($transactionId, $reference)
     {
         return Db::getInstance()->update('redenlace_transaction', array(

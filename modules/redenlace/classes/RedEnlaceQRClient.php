@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__ . '/RedEnlaceQRHttpException.php';
+
 /**
  * Generates RedEnlace payment QR codes through the documented QR API.
  *
@@ -124,7 +126,8 @@ class RedEnlaceQRClient
         ), $json);
 
         if ($response['status'] < 200 || $response['status'] >= 300) {
-            throw new RuntimeException($this->buildHttpErrorMessage($response));
+            $retryAfter = isset($response['retry_after']) ? $response['retry_after'] : null;
+            throw new RedEnlaceQRHttpException($this->buildHttpErrorMessage($response), (int) $response['status'], $retryAfter);
         }
 
         $body = json_decode($response['body'], true);
@@ -392,11 +395,22 @@ class RedEnlaceQRClient
             throw new RuntimeException('Unable to initialize the RedEnlace QR HTTP client.');
         }
 
+        $retryAfter = null;
         curl_setopt_array($ch, array(
             CURLOPT_POST => true,
             CURLOPT_POSTFIELDS => $json,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_HEADERFUNCTION => function ($handle, $line) use (&$retryAfter) {
+                // Discard prior response headers (for example HTTP 100).
+                if (preg_match('/^HTTP\/\S+\s+\d{3}/i', $line)) {
+                    $retryAfter = null;
+                } elseif (preg_match('/^Retry-After:\s*(\d{1,6})\s*$/i', trim($line), $matches)) {
+                    $seconds = (int) $matches[1];
+                    $retryAfter = $seconds <= 604800 ? $seconds : null;
+                }
+                return strlen($line);
+            },
             CURLOPT_CONNECTTIMEOUT => self::DEFAULT_CONNECT_TIMEOUT,
             CURLOPT_TIMEOUT => self::DEFAULT_TIMEOUT,
             CURLOPT_FOLLOWLOCATION => false,
@@ -412,7 +426,7 @@ class RedEnlaceQRClient
             throw new RuntimeException('Unable to request RedEnlace QR generation.');
         }
 
-        return array('status' => $status, 'body' => $body);
+        return array('status' => $status, 'body' => $body, 'retry_after' => $retryAfter);
     }
 
     /**
@@ -466,6 +480,10 @@ class RedEnlaceQRClient
             throw new RuntimeException('The RedEnlace QR test transport returned an invalid response.');
         }
 
+        if (isset($response['retry_after']) && (!is_int($response['retry_after'])
+            || $response['retry_after'] < 0 || $response['retry_after'] > 604800)) {
+            unset($response['retry_after']);
+        }
         return $response;
     }
 
@@ -586,3 +604,4 @@ class RedEnlaceQRClient
         }
     }
 }
+

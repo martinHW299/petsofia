@@ -5,6 +5,7 @@ if (!defined('_PS_VERSION_')) {
 }
 
 require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceTransactionRepository.php';
+require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceQRHttpException.php';
 require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceOrderSynchronizer.php';
 require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceWebhookProcessor.php';
 require_once _PS_MODULE_DIR_ . 'redenlace/classes/RedEnlaceCartSnapshot.php';
@@ -64,6 +65,11 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
                 $transaction = $transactionId > 0 ? $repository->findById($transactionId)
                     : $repository->findByOrderId((int) Tools::getValue('id_order'));
                 if (!is_array($transaction) || empty($transaction['qr_base64'])) {
+                    $orderId = is_array($transaction) && !empty($transaction['id_order'])
+                        ? (int) $transaction['id_order'] : (int) Tools::getValue('id_order');
+                    if ($this->assignUnavailableOrder($orderId, Tools::getValue('key'))) {
+                        return;
+                    }
                     throw new RuntimeException('No QR is available for this transaction.');
                 }
                 $cart = new Cart((int) $transaction['id_cart']);
@@ -110,8 +116,35 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
             ));
         } catch (Exception $exception) {
             $this->logInitiationFailure($exception);
+            $cart = $this->context->cart;
+            if (Validate::isLoadedObject($cart) && Validate::isLoadedObject($this->context->customer)
+                && (int) $cart->id_customer === (int) $this->context->customer->id) {
+                $this->assignUnavailableOrder((int) Order::getIdByCartId((int) $cart->id), (string) $cart->secure_key);
+            }
             $this->errors[] = $this->module->l('No fue posible iniciar o recuperar el pago QR. Revisa tu compra o contacta a la tienda antes de intentar otro pago.', 'payment');
         }
+    }
+
+    /**
+     * Show an existing order without claiming that a QR or payment exists.
+     *
+     * @param int $orderId
+     * @param mixed $key
+     * @return bool
+     */
+    private function assignUnavailableOrder($orderId, $key)
+    {
+        if ((int) $orderId < 1) {
+            return false;
+        }
+        $order = new Order((int) $orderId);
+        if (!Validate::isLoadedObject($order) || $order->module !== $this->module->name) {
+            return false;
+        }
+        $cart = new Cart((int) $order->id_cart);
+        $this->assertPaymentCart($cart, $key);
+        $this->context->smarty->assign('redenlace_pending_order_reference', (string) $order->reference);
+        return true;
     }
 
     /** @param Cart $cart @param mixed $key @return void */
@@ -183,6 +216,24 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
         return $createdAt + (int) Configuration::get(Redenlace::CONFIG_QR_VALIDITY);
     }
 
+    /**
+     * Format prices with the same locale and currency used by PrestaShop.
+     *
+     * @param mixed $amount
+     * @param Currency $currency
+     * @return mixed
+     */
+    private function formatPrice($amount, Currency $currency)
+    {
+        if (!is_numeric($amount)) {
+            return $amount;
+        }
+
+        /** @var Context $context */
+        $context = $this->context;
+        return Tools::getContextLocale($context)->formatPrice($amount, $currency->iso_code);
+    }
+
     /** @param Cart $cart @return array */
     private function getCartPurchaseSummary(Cart $cart)
     {
@@ -198,7 +249,7 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
             $items[] = array(
                 'name' => (string) $product['name'] . (!empty($product['attributes']) ? ' - ' . $product['attributes'] : ''),
                 'quantity' => $quantity,
-                'total' => Tools::displayPrice($product['total_wt'], $currency)
+                'total' => $this->formatPrice($product['total_wt'], $currency)
             );
         }
         $shipping = $cart->getOrderTotal(true, Cart::ONLY_SHIPPING);
@@ -206,11 +257,11 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
         $discount = $cart->getOrderTotal(true, Cart::ONLY_DISCOUNTS);
         return array(
             'order_reference' => '', 'items' => $items, 'item_count' => $count,
-            'subtotal' => Tools::displayPrice($cart->getOrderTotal(true, Cart::ONLY_PRODUCTS), $currency),
-            'shipping' => (float) $shipping > 0 ? Tools::displayPrice($shipping, $currency) : null,
-            'wrapping' => (float) $wrapping > 0 ? Tools::displayPrice($wrapping, $currency) : null,
-            'discount' => (float) $discount > 0 ? Tools::displayPrice($discount, $currency) : null,
-            'total' => Tools::displayPrice($cart->getOrderTotal(true, Cart::BOTH), $currency)
+            'subtotal' => $this->formatPrice($cart->getOrderTotal(true, Cart::ONLY_PRODUCTS), $currency),
+            'shipping' => (float) $shipping > 0 ? $this->formatPrice($shipping, $currency) : null,
+            'wrapping' => (float) $wrapping > 0 ? $this->formatPrice($wrapping, $currency) : null,
+            'discount' => (float) $discount > 0 ? $this->formatPrice($discount, $currency) : null,
+            'total' => $this->formatPrice($cart->getOrderTotal(true, Cart::BOTH), $currency)
         );
     }
 
@@ -242,7 +293,7 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
             $items[] = array(
                 'name' => isset($product['product_name']) ? (string) $product['product_name'] : '',
                 'quantity' => $quantity,
-                'total' => Tools::displayPrice(
+                'total' => $this->formatPrice(
                     isset($product['total_price_tax_incl']) ? $product['total_price_tax_incl'] : 0,
                     $currency
                 )
@@ -253,14 +304,14 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
             'order_reference' => $order->reference,
             'items' => $items,
             'item_count' => $itemCount,
-            'subtotal' => Tools::displayPrice($order->total_products_wt, $currency),
+            'subtotal' => $this->formatPrice($order->total_products_wt, $currency),
             'shipping' => (float) $order->total_shipping_tax_incl > 0
-                ? Tools::displayPrice($order->total_shipping_tax_incl, $currency) : null,
+                ? $this->formatPrice($order->total_shipping_tax_incl, $currency) : null,
             'wrapping' => (float) $order->total_wrapping_tax_incl > 0
-                ? Tools::displayPrice($order->total_wrapping_tax_incl, $currency) : null,
+                ? $this->formatPrice($order->total_wrapping_tax_incl, $currency) : null,
             'discount' => (float) $order->total_discounts_tax_incl > 0
-                ? Tools::displayPrice($order->total_discounts_tax_incl, $currency) : null,
-            'total' => Tools::displayPrice($order->total_paid_tax_incl, $currency)
+                ? $this->formatPrice($order->total_discounts_tax_incl, $currency) : null,
+            'total' => $this->formatPrice($order->total_paid_tax_incl, $currency)
         );
     }
 
@@ -286,9 +337,17 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
      */
     private function logInitiationFailure(Exception $exception)
     {
+        $httpStatus = $exception instanceof RedEnlaceQRHttpException ? (int) $exception->getCode() : 0;
+        $retryAfter = $exception instanceof RedEnlaceQRHttpException ? $exception->getRetryAfterSeconds() : null;
+        if (!RedEnlaceFileLogger::write('payment_initiation_failed', (int) $this->context->cart->id, $httpStatus, $retryAfter)) {
+            PrestaShopLogger::addLog('RedEnlace diagnostic file is unavailable.', 2, null, 'Redenlace', 0, true);
+        }
         PrestaShopLogger::addLog(
             'QR payment initiation failed for cart #' . (int) $this->context->cart->id
-            . ' (' . get_class($exception) . ').',
+            . ' (' . get_class($exception) . ' at ' . basename($exception->getFile())
+            . ':' . (int) $exception->getLine()
+            . ($httpStatus >= 100 && $httpStatus <= 599 ? ', HTTP ' . $httpStatus : '')
+            . (is_int($retryAfter) ? ', Retry-After ' . $retryAfter . 's' : '') . ').',
             3,
             null,
             'Cart',

@@ -103,8 +103,23 @@ class RedEnlaceOrderSynchronizer
                 throw new RuntimeException('The verified RedEnlace transaction does not match its PrestaShop order.');
             }
 
+            // A terminal QR does not automatically cancel a purchase created
+            // by the cart-snapshot flow; the customer may need another attempt.
+            if (($verified['estado'] === 'CANCELADO' || $verified['estado'] === 'EXPIRADO')
+                && !empty($lockedTransaction['cart_fingerprint']) && !empty($lockedTransaction['cart_snapshot'])
+                && in_array((int) $order->current_state,
+                    array($pendingStateId, (int) $this->module->getReviewOrderStateId()), true)) {
+                if (!$this->repository->markOrderSynchronized($transactionId)) {
+                    throw new RuntimeException('Unable to record terminal QR processing.');
+                }
+                return true;
+            }
+
             $paidStateId = (int) Configuration::get('PS_OS_PAYMENT');
             if ((int) $order->current_state === $paidStateId || (int) $order->current_state === $targetStateId) {
+                if ($verified['estado'] === 'PAGADO') {
+                    $this->assertVerifiedOrderPayment($order, $lockedTransaction);
+                }
                 $stage = 'synchronization-marker';
                 if (!$this->repository->markOrderSynchronized((int) $lockedTransaction['id_redenlace_transaction'])) {
                     throw new RuntimeException('Unable to record RedEnlace order synchronization.');
@@ -121,7 +136,10 @@ class RedEnlaceOrderSynchronizer
             $isLegacyTerminal = $isVerifiedCancellation
                 && in_array((int) $order->current_state, $legacyTerminalStates, true);
             if ((int) $order->current_state !== $pendingStateId
-                && (int) $order->current_state !== $legacyPendingStateId && !$isLegacyTerminal) {
+                && (int) $order->current_state !== $legacyPendingStateId
+                && !($verified['estado'] === 'PAGADO'
+                    && (int) $order->current_state === (int) $this->module->getReviewOrderStateId())
+                && !$isLegacyTerminal) {
                 throw new RuntimeException('The PrestaShop order is not awaiting RedEnlace payment.');
             }
 
@@ -130,12 +148,22 @@ class RedEnlaceOrderSynchronizer
                 $this->assertNoOtherUnresolvedAttempts($lockedTransaction);
             }
 
+            if ($verified['estado'] === 'PAGADO') {
+                $stage = 'payment-validation';
+                $this->registerVerifiedOrderPayment($order, $lockedTransaction);
+                $this->assertVerifiedOrderPayment($order, $lockedTransaction);
+            }
+
             $stage = 'order-history-state-change';
             $history = new OrderHistory();
             $history->id_order = (int) $order->id;
-            $history->changeIdOrderState($targetStateId, $order);
+            $history->changeIdOrderState($targetStateId, $order, $verified['estado'] === 'PAGADO');
             if (!$history->addWithemail()) {
                 throw new RuntimeException('Unable to add the RedEnlace order history entry.');
+            }
+            if ($verified['estado'] === 'PAGADO') {
+                $stage = 'payment-validation';
+                $this->assertVerifiedOrderPayment(new Order((int) $order->id), $lockedTransaction);
             }
             $stage = 'synchronization-marker';
             if (!$this->repository->markOrderSynchronized((int) $lockedTransaction['id_redenlace_transaction'])) {
@@ -166,6 +194,9 @@ class RedEnlaceOrderSynchronizer
      */
     private function logSynchronizationFailure($transactionId, $stage, Exception $exception)
     {
+        if (class_exists('RedEnlaceFileLogger', false)) {
+            RedEnlaceFileLogger::write('order_sync_failed', (int) $transactionId);
+        }
         PrestaShopLogger::addLog(
             'RedEnlace order synchronization failed at stage ' . $stage
             . ' for transaction #' . (int) $transactionId
@@ -222,6 +253,51 @@ class RedEnlaceOrderSynchronizer
         return Validate::isLoadedObject($currency)
             && hash_equals((string) $transaction['currency'], (string) $currency->iso_code)
             && $this->normalizeAmount($order->total_paid_tax_incl) === $this->normalizeAmount($transaction['amount']);
+    }
+
+    /** Never infer a matching financial record from the order state alone. */
+    private function assertVerifiedOrderPayment(Order $order, array $transaction)
+    {
+        if (empty($transaction['atc_reference'])) {
+            throw new RuntimeException('The verified payment reference is missing.');
+        }
+        $matches = 0;
+        $payments = $order->getOrderPaymentCollection();
+        foreach ($payments as $payment) {
+            if (!hash_equals((string) $transaction['atc_reference'], (string) $payment->transaction_id)
+                || (int) $payment->id_currency !== (int) $order->id_currency
+                || $this->normalizeAmount($payment->amount) !== $this->normalizeAmount($transaction['amount'])) {
+                throw new RuntimeException('The order has an incompatible payment requiring review.');
+            }
+            ++$matches;
+        }
+        if ($matches !== 1) {
+            throw new RuntimeException('The verified order payment requires review.');
+        }
+        if ($this->normalizeAmount($order->total_paid_real) !== $this->normalizeAmount($transaction['amount'])) {
+            throw new RuntimeException('The order payment total requires review.');
+        }
+    }
+
+    /** Register only a verified single payment, refusing ambiguous invoices. */
+    private function registerVerifiedOrderPayment(Order $order, array $transaction)
+    {
+        foreach ($order->getInvoicesCollection() as $invoice) {
+            // Pre-existing invoices need an explicit association procedure.
+            // Never let the state transition create an additional payment.
+            throw new RuntimeException('An existing invoice requires payment review.');
+        }
+        $payments = $order->getOrderPaymentCollection();
+        foreach ($payments as $payment) {
+            // Existing records, including duplicates, are checked by the
+            // caller before an order state transition is attempted.
+            return;
+        }
+        if (empty($transaction['atc_reference']) || !$order->addOrderPayment(
+            (float) $transaction['amount'], null, (string) $transaction['atc_reference']
+        )) {
+            throw new RuntimeException('Unable to register the verified payment.');
+        }
     }
 
     /**
