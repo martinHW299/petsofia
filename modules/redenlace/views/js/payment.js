@@ -4,6 +4,8 @@ document.addEventListener('DOMContentLoaded', function () {
     var payment = document.getElementById('redenlace-payment');
     var statusMessage = document.getElementById('redenlace-payment-status');
     var qrImage = document.getElementById('redenlace-qr-image');
+    var qrDownload = document.getElementById('redenlace-qr-download');
+    var retry = document.getElementById('redenlace-qr-retry');
     var expiry = document.getElementById('redenlace-qr-expiry');
     var waiting = document.getElementById('redenlace-qr-waiting');
 
@@ -39,7 +41,7 @@ document.addEventListener('DOMContentLoaded', function () {
             PAGADO: 'Pago confirmado. Serás redirigido a la confirmación de tu pedido.',
             REVISION: 'Recibimos una confirmación de pago que requiere revisión. Contacta a la tienda antes de intentar otro pago.',
             CANCELADO: 'El pago fue cancelado. Contacta a la tienda para revisar tu pedido.',
-            EXPIRADO: 'El código QR venció. Contacta a la tienda para revisar tu pedido.',
+            EXPIRADO: 'El código QR venció. Puedes generar uno nuevo para pagar tu pedido.',
             ERROR: 'No fue posible confirmar el pago. Contacta a la tienda para revisar tu pedido.'
         };
         if (!messages[status]) {
@@ -52,6 +54,12 @@ document.addEventListener('DOMContentLoaded', function () {
         statusMessage.hidden = false;
         if (qrImage) {
             qrImage.hidden = true;
+        }
+        if (qrDownload) {
+            qrDownload.hidden = true;
+        }
+        if (retry && status === 'EXPIRADO') {
+            retry.hidden = false;
         }
         if (expiry) {
             expiry.hidden = true;
@@ -114,6 +122,9 @@ document.addEventListener('DOMContentLoaded', function () {
         if (remaining === 0) {
             if (qrImage) {
                 qrImage.hidden = true;
+            }
+            if (qrDownload) {
+                qrDownload.hidden = true;
             }
             if (expiredMessage) {
                 expiredMessage.hidden = false;

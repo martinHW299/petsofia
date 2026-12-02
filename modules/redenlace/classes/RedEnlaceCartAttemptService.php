@@ -30,8 +30,12 @@ class RedEnlaceCartAttemptService
         $this->snapshots = $snapshots;
     }
 
-    /** @param Cart $cart @return array */
-    public function start(Cart $cart)
+    /**
+     * @param Cart $cart
+     * @param string|null $requiredFingerprint Expected cart fingerprint for a retry.
+     * @return array
+     */
+    public function start(Cart $cart, $requiredFingerprint = null)
     {
         $customerId = (int) $cart->id_customer;
         $secureKey = (string) $cart->secure_key;
@@ -60,6 +64,10 @@ class RedEnlaceCartAttemptService
                     throw new RuntimeException('The cart is no longer eligible for QR payment.');
                 }
                 $snapshot = $this->snapshots->capture($cart);
+                if ($requiredFingerprint !== null && (!is_string($requiredFingerprint) || $requiredFingerprint === ''
+                    || !hash_equals($requiredFingerprint, $snapshot['fingerprint']))) {
+                    throw new RuntimeException('The cart changed since the previous QR attempt.');
+                }
                 $attempts = $this->repository->findAllByCartId($cart->id);
                 if (!is_array($attempts)) {
                     throw new RuntimeException('Unable to load QR payment attempts.');

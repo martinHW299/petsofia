@@ -8,6 +8,10 @@
         <div class="redenlace-payment__qr-column">
           <p>{l s='Escanea el código QR desde la aplicación de tu banco para pagar tu pedido.' mod='redenlace'}</p>
           <p id="redenlace-qr-image"{if $transaction.status != 'PENDIENTE' || $transaction.expiry_countdown == '00:00:00' || $transaction.cart_changed} hidden{/if}><img src="data:image/png;base64,{$transaction.qr_base64|escape:'htmlall':'UTF-8'}" alt="{l s='Código QR de pago' mod='redenlace'}"></p>
+          <p id="redenlace-qr-download"{if $transaction.status != 'PENDIENTE' || $transaction.expiry_countdown == '00:00:00' || $transaction.cart_changed} hidden{/if}>
+            <a class="btn btn-secondary" href="data:image/png;base64,{$transaction.qr_base64|escape:'htmlall':'UTF-8'}" download="qr-pago-redenlace.png">{l s='Descargar QR' mod='redenlace'}</a>
+            <br><small>{l s='Guarda la imagen y selecciónala desde tu banca móvil si tu aplicación admite pagos con imágenes de la galería.' mod='redenlace'}</small>
+          </p>
           {if $transaction.cart_changed}
             <p>{l s='Tu carrito cambió. Vuelve al checkout para actualizar el pago.' mod='redenlace'} <a href="{$checkout_url|escape:'htmlall':'UTF-8'}">{l s='Volver al checkout' mod='redenlace'}</a></p>
           {/if}
@@ -23,6 +27,13 @@
             data-status-url="{$transaction.status_url|escape:'htmlall':'UTF-8'}"
             data-confirmation-url="{$transaction.confirmation_url|escape:'htmlall':'UTF-8'}">
           </div>
+          <form id="redenlace-qr-retry" method="post" action="{$transaction.retry_url|escape:'htmlall':'UTF-8'}" hidden>
+            <input type="hidden" name="redenlace_token" value="{$transaction.retry_token|escape:'htmlall':'UTF-8'}">
+            <input type="hidden" name="redenlace_retry" value="1">
+            <input type="hidden" name="id_transaction" value="{$transaction.id_redenlace_transaction|intval}">
+            <input type="hidden" name="key" value="{$transaction.cart_key|escape:'htmlall':'UTF-8'}">
+            <button type="submit" class="btn btn-primary">{l s='Generar nuevo QR' mod='redenlace'}</button>
+          </form>
         </div>
         <aside class="redenlace-payment__summary" aria-label="{l s='Resumen de compra' mod='redenlace'}">
           <h2>{l s='Resumen de compra' mod='redenlace'}</h2>

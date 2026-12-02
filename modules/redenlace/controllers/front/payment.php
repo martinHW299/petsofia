@@ -36,19 +36,37 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
                 if (!is_string($token) || !hash_equals(Tools::getToken(false), $token)) {
                     throw new RuntimeException('Invalid checkout token.');
                 }
-                $this->assertCartContext();
                 $this->module->assertCheckoutConfiguration();
                 $repository = new RedEnlaceTransactionRepository();
+                $cart = $this->context->cart;
+                $requiredFingerprint = null;
+                if (Tools::getValue('redenlace_retry') === '1') {
+                    $previous = $repository->findById((int) Tools::getValue('id_transaction'));
+                    if (!is_array($previous) || empty($previous['atc_reference']) || empty($previous['cart_fingerprint'])
+                        || !$this->module->isPaymentAvailable()) {
+                        throw new RuntimeException('The previous payment attempt is unavailable.');
+                    }
+                    $cart = new Cart((int) $previous['id_cart']);
+                    $this->assertPaymentCart($cart, Tools::getValue('key'));
+                    $processor = new RedEnlaceWebhookProcessor($this->module, $repository);
+                    $verified = $processor->reconcile((string) $previous['atc_reference']);
+                    if ($verified['status'] !== 'EXPIRADO') {
+                        throw new RuntimeException('The previous QR expiration has not been confirmed.');
+                    }
+                    $requiredFingerprint = (string) $previous['cart_fingerprint'];
+                } else {
+                    $this->assertCartContext();
+                }
                 $service = new RedEnlaceCartAttemptService(
                     $this->module, $repository,
                     new RedEnlaceWebhookProcessor($this->module, $repository), new RedEnlaceCartSnapshot()
                 );
-                $transaction = $service->start($this->context->cart);
+                $transaction = $service->start($cart, $requiredFingerprint);
                 if ($transaction['status'] !== 'PENDIENTE' || empty($transaction['qr_base64'])) {
                     throw new RuntimeException('No QR is available for this transaction.');
                 }
                 $cart = new Cart((int) $transaction['id_cart']);
-                $this->assertPaymentCart($cart, (string) $this->context->customer->secure_key);
+                $this->assertPaymentCart($cart, (string) $cart->secure_key);
                 $recoveryUrl = $this->context->link->getModuleLink($this->module->name, 'payment', array(
                     'id_transaction' => (int) $transaction['id_redenlace_transaction'],
                     'key' => $cart->secure_key
@@ -108,6 +126,9 @@ class RedenlacePaymentModuleFrontController extends ModuleFrontController
                 true
             );
             $transaction['confirmation_url'] = '';
+            $transaction['retry_url'] = $this->context->link->getModuleLink($this->module->name, 'payment', array(), true);
+            $transaction['retry_token'] = Tools::getToken(false);
+            $transaction['cart_key'] = $cart->secure_key;
             $this->context->smarty->assign(array(
                 'transaction' => $transaction,
                 'purchase' => !empty($transaction['id_order'])
