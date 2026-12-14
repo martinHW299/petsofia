@@ -13,13 +13,13 @@ class Cybersource extends PaymentModule
         $this->name = 'cybersource';
         $this->tab = 'payments_gateways';
         $this->version = '0.1.0';
-        $this->author = 'Petsofia';
+        $this->author = 'LogicaTI';
         $this->bootstrap = true;
         $this->currencies = true;
         $this->currencies_mode = 'checkbox';
         parent::__construct();
-        $this->displayName = $this->l('Pago con tarjeta de crédito o débito');
-        $this->description = $this->l('Opción de tarjeta en preparación. Todavía no procesa pagos.');
+        $this->displayName = $this->l('Cybersource TDC y TDD');
+        $this->description = $this->l('Pagos con tarjeta de crédito o débito mediante Cybersource. En preparación.');
         $this->ps_versions_compliancy = array('min' => '1.7.8.2', 'max' => '1.7.8.2');
     }
 
