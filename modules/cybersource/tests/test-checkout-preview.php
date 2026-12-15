@@ -13,6 +13,10 @@ namespace PrestaShop\PrestaShop\Core\Payment {
 }
 
 namespace {
+    if (PHP_SAPI !== 'cli') {
+        http_response_code(404);
+        exit;
+    }
     define('_PS_VERSION_', '1.7.8.2');
     class PaymentModule
     {
@@ -47,7 +51,7 @@ namespace {
     $options = $module->hookPaymentOptions(array());
     checkPreview(count($options) === 1 && $options[0]->action === '/payment');
     checkPreview(strpos($options[0]->text, 'preparación') !== false);
-    checkPreview(strpos($options[0]->information, 'no procesa pagos') !== false);
+    checkPreview(stripos($options[0]->information, 'no procesa pagos') !== false);
     $module->active = false;
     checkPreview($module->hookPaymentOptions(array()) === array());
     echo "Checkout preview tests passed.\n";

@@ -21,6 +21,16 @@ docker-data/
 !/artifacts/redenlace/.gitkeep
 /artifacts/redenlace/*.zip
 
+# CyberSource: credenciales y paquetes locales del módulo
+/modules/cybersource/.certs/*
+!/modules/cybersource/.certs/.htaccess
+/modules/cybersource/**/*.pem
+/modules/cybersource/**/*.key
+/modules/cybersource/**/*.p12
+/modules/cybersource/**/*.pfx
+/cybersource*.zip
+/modules/cybersource*.zip
+
 # Cachés y resultados de pruebas PHP
 .phpunit.result.cache
 .phpunit.cache/

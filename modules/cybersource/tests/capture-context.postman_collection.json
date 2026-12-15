@@ -1,0 +1,21 @@
+{
+  "info": {
+    "name": "CyberSource - Capture Context Sandbox",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Crear Capture Context",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Content-Type", "value": "application/json"},
+          {"key": "Authorization", "value": "Bearer {{cybersource_jwt}}"}
+        ],
+        "body": {"mode": "raw", "raw": "{{capture_context_body}}", "options": {"raw": {"language": "json"}}},
+        "url": {"raw": "https://apitest.cybersource.com/microform/v2/sessions", "protocol": "https", "host": ["apitest", "cybersource", "com"], "path": ["microform", "v2", "sessions"]}
+      },
+      "response": []
+    }
+  ]
+}

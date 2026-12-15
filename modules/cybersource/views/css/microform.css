@@ -1,0 +1,4 @@
+#cybersource-form { max-width: 32rem; }
+#cybersource-form label { display: block; margin-top: 1rem; }
+#cybersource-form input, .cybersource-secure-field { width: 100%; min-height: 2.75rem; padding: .5rem; border: 1px solid #777; background: #fff; }
+#cybersource-form button { margin-top: 1rem; }

@@ -62,8 +62,8 @@ class Cybersource extends PaymentModule
             return array();
         }
         $option = new PrestaShop\PrestaShop\Core\Payment\PaymentOption();
-        $option->setCallToActionText($this->l('Tarjeta de crédito o débito (en preparación)'));
-        $option->setAdditionalInformation($this->l('Esta opción aún no procesa pagos. Selecciona otro medio para completar tu compra.'));
+        $option->setCallToActionText($this->l('Tarjeta de crédito o débito (prueba sandbox en preparación)'));
+        $option->setAdditionalInformation($this->l('Prueba con tarjetas sandbox. No procesa pagos ni crea pedidos.'));
         $option->setAction($this->context->link->getModuleLink($this->name, 'payment', array(), true));
         return array($option);
     }
